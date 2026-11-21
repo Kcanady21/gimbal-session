@@ -57,7 +57,7 @@ pub fn read_start_pid() -> io::Result<Option<i32>> {
         Err(err) => return Err(err),
     };
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    file.take(64).read_to_string(&mut text)?;
     Ok(text.trim().parse().ok().filter(|pid| *pid > 0))
 }
 

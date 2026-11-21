@@ -115,6 +115,15 @@ impl Config {
         let mut cfg = Config::default();
         let mut warnings = Vec::new();
         for path in paths {
+            if let Ok(meta) = std::fs::metadata(path)
+                && meta.len() > 1024 * 1024
+            {
+                warnings.push(format!(
+                    "ignoring {}: larger than 1 MiB",
+                    path.display()
+                ));
+                continue;
+            }
             match std::fs::read_to_string(path) {
                 Ok(text) => match parse(&text) {
                     Ok(file) => cfg.apply(file),

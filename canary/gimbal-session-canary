@@ -477,9 +477,10 @@ FIXTURE
 
     cat > "$fixtures/fallback-recorder" <<'FIXTURE'
 #!/bin/sh
-# Selftest fixture: run as the fallback compositor, record that fallback ran
-# and whether MANGO_NO_SESSION was wrongly still set.
+# Selftest fixture: run as the fallback compositor, record that fallback ran,
+# whether MANGO_NO_SESSION was wrongly still set, and the environment it got.
 printf 'fallback MANGO_NO_SESSION=%s\n' "${MANGO_NO_SESSION-}" >> "${XDG_RUNTIME_DIR:-/tmp}/selftest-fallback.log"
+/usr/bin/env > "${XDG_RUNTIME_DIR:-/tmp}/selftest-fallback-env-$$.txt"
 exit 0
 FIXTURE
 

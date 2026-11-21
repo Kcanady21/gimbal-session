@@ -69,6 +69,17 @@ pub fn read(path: &Path) -> State {
             return State::default();
         }
     };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            logging::warn(&format!("cannot read fallback marker: {err}"));
+            return State::default();
+        }
+    };
+    if meta.len() > 1024 * 1024 {
+        logging::warn("ignoring fallback marker: larger than 1 MiB");
+        return State::default();
+    }
     let mut text = String::new();
     if let Err(err) = std::io::Read::read_to_string(&mut file, &mut text) {
         logging::warn(&format!("cannot read fallback marker: {err}"));

@@ -498,6 +498,13 @@ fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<
     if recorder_lines(recorder_log) != 3 {
         return Err("the third start did not go straight to fallback".into());
     }
+    let recorded = std::fs::read_to_string(recorder_log).unwrap_or_default();
+    if recorded
+        .lines()
+        .any(|line| line != "fallback MANGO_NO_SESSION=")
+    {
+        return Err("fallback kept MANGO_NO_SESSION or recorded a bad line".into());
+    }
 
     // Simulate Kyle clearing the counter but keeping the history.
     let mut state = fallback::read(marker);
