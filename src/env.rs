@@ -51,7 +51,7 @@ pub fn write_start_pid(pid: i32) -> io::Result<()> {
 }
 
 pub fn read_start_pid() -> io::Result<Option<i32>> {
-    let mut file = match open_nofollow(&start_pid_path(), false) {
+    let file = match open_nofollow(&start_pid_path(), false) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
