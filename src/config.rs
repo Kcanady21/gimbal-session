@@ -1,0 +1,313 @@
+//! Configuration loading.
+//!
+//! There is deliberately no TOML crate. The format is a strict `key = value`
+//! line format; a malformed file is ignored as a whole and the built-in
+//! defaults are used. A bad config must never block login.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The allowlist from design section 3.1.4.
+pub const DEFAULT_ALLOW: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_ID",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+];
+
+/// Compiled-in denylist from design section 3.1.4. It always wins over
+/// `env.allow`.
+pub const DENYLIST: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "PYTHONPATH",
+    "PERL5LIB",
+    "GIO_MODULE_DIR",
+    "GTK_MODULES",
+    "GTK_PATH",
+    "QT_PLUGIN_PATH",
+    "NODE_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+];
+
+pub const SYSTEM_CONFIG: &str = "/usr/share/gimbal-session/config";
+pub const ETC_CONFIG: &str = "/etc/gimbal-session/config";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Extra names added to [`DEFAULT_ALLOW`].
+    pub env_allow: Vec<String>,
+    pub ready_timeout: Duration,
+    pub compositor_path: PathBuf,
+    pub fallback_path: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            env_allow: Vec::new(),
+            ready_timeout: Duration::from_secs(20),
+            compositor_path: PathBuf::from("/usr/bin/mango"),
+            fallback_path: PathBuf::from("/usr/bin/mango"),
+        }
+    }
+}
+
+/// A value that is valid as an environment variable name.
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+impl Config {
+    /// The effective allowlist: built-in names plus configured extras, minus
+    /// the compiled-in denylist, de-duplicated, in declaration order.
+    pub fn allowlist(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in DEFAULT_ALLOW
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.env_allow.iter().cloned())
+        {
+            if DENYLIST.contains(&name.as_str()) {
+                continue;
+            }
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// The configured search path, in increasing priority order.
+    pub fn search_paths() -> Vec<PathBuf> {
+        let mut paths = vec![PathBuf::from(SYSTEM_CONFIG), PathBuf::from(ETC_CONFIG)];
+        let user = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(dir) = user {
+            paths.push(dir.join("gimbal-session/config"));
+        }
+        paths
+    }
+
+    /// Load all config files. Returns the merged config and warnings.
+    ///
+    /// Warnings never contain values from the files, only paths and keys, so
+    /// they are safe to log.
+    pub fn load() -> (Config, Vec<String>) {
+        Self::load_from(&Self::search_paths())
+    }
+
+    pub fn load_from(paths: &[PathBuf]) -> (Config, Vec<String>) {
+        let mut cfg = Config::default();
+        let mut warnings = Vec::new();
+        for path in paths {
+            match std::fs::read_to_string(path) {
+                Ok(text) => match parse(&text) {
+                    Ok(file) => cfg.apply(file),
+                    Err(err) => warnings.push(format!(
+                        "ignoring {}: {}; using defaults from here",
+                        path.display(),
+                        err
+                    )),
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => warnings.push(format!(
+                    "cannot read {}: {}; using defaults from here",
+                    path.display(),
+                    err
+                )),
+            }
+        }
+        (cfg, warnings)
+    }
+
+    fn apply(&mut self, file: FileConfig) {
+        self.env_allow.extend(file.env_allow);
+        if let Some(v) = file.ready_timeout {
+            self.ready_timeout = v;
+        }
+        if let Some(v) = file.compositor_path {
+            self.compositor_path = v;
+        }
+        if let Some(v) = file.fallback_path {
+            self.fallback_path = v;
+        }
+        // Keep de-duplication stable across files.
+        let mut seen = Vec::new();
+        self.env_allow.retain(|n| {
+            if seen.contains(n) {
+                false
+            } else {
+                seen.push(n.clone());
+                true
+            }
+        });
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FileConfig {
+    env_allow: Vec<String>,
+    ready_timeout: Option<Duration>,
+    compositor_path: Option<PathBuf>,
+    fallback_path: Option<PathBuf>,
+}
+
+fn parse(text: &str) -> Result<FileConfig, String> {
+    let mut out = FileConfig::default();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {}: expected `key = value`", idx + 1));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "env.allow" => {
+                if value.is_empty() {
+                    continue;
+                }
+                for name in value.split_whitespace() {
+                    if !is_valid_env_name(name) {
+                        return Err(format!("line {}: invalid environment name", idx + 1));
+                    }
+                    out.env_allow.push(name.to_string());
+                }
+            }
+            "ready.timeout" => {
+                let secs: u64 = value
+                    .parse()
+                    .map_err(|_| format!("line {}: ready.timeout is not a number", idx + 1))?;
+                if !(1..=600).contains(&secs) {
+                    return Err(format!(
+                        "line {}: ready.timeout must be between 1 and 600",
+                        idx + 1
+                    ));
+                }
+                out.ready_timeout = Some(Duration::from_secs(secs));
+            }
+            "compositor.path" => out.compositor_path = Some(parse_path(value, idx)?),
+            "fallback.path" => out.fallback_path = Some(parse_path(value, idx)?),
+            _ => return Err(format!("line {}: unknown key", idx + 1)),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_path(value: &str, idx: usize) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    if value.is_empty() || !path.is_absolute() {
+        return Err(format!("line {}: path must be absolute", idx + 1));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Build a map of the current process environment for the given names.
+pub fn collect_allowed(allow: &[String]) -> Vec<(String, String)> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    allow
+        .iter()
+        .filter(|name| !DENYLIST.contains(&name.as_str()))
+        .filter_map(|name| env.get(name).map(|v| (name.clone(), v.clone())))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gimbal-session-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn defaults() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ready_timeout, Duration::from_secs(20));
+        assert_eq!(cfg.allowlist(), DEFAULT_ALLOW);
+    }
+
+    #[test]
+    fn parse_adds_names_and_overrides() {
+        let a = tmp(
+            "a",
+            "# comment\nenv.allow = FOO BAR\nready.timeout = 5\ncompositor.path = /bin/true\n",
+        );
+        let (cfg, warns) = Config::load_from(std::slice::from_ref(&a));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(cfg.ready_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.compositor_path, PathBuf::from("/bin/true"));
+        assert!(cfg.allowlist().contains(&"FOO".to_string()));
+        std::fs::remove_file(a).unwrap();
+    }
+
+    #[test]
+    fn later_file_wins() {
+        let a = tmp("later-a", "ready.timeout = 5\n");
+        let b = tmp("later-b", "ready.timeout = 9\n");
+        let (cfg, _) = Config::load_from(&[a.clone(), b.clone()]);
+        assert_eq!(cfg.ready_timeout, Duration::from_secs(9));
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn bad_file_is_ignored_entirely() {
+        let a = tmp("bad", "ready.timeout = 5\nnonsense = 1\n");
+        let (cfg, warns) = Config::load_from(std::slice::from_ref(&a));
+        assert_eq!(cfg.ready_timeout, Duration::from_secs(20));
+        assert_eq!(warns.len(), 1);
+        std::fs::remove_file(a).unwrap();
+    }
+
+    #[test]
+    fn denylist_cannot_be_overridden() {
+        let a = tmp("deny", "env.allow = LD_PRELOAD FOO\n");
+        let (cfg, warns) = Config::load_from(std::slice::from_ref(&a));
+        assert!(warns.is_empty());
+        let allow = cfg.allowlist();
+        assert!(!allow.contains(&"LD_PRELOAD".to_string()));
+        assert!(allow.contains(&"FOO".to_string()));
+        std::fs::remove_file(a).unwrap();
+    }
+
+    #[test]
+    fn invalid_names_rejected() {
+        assert!(is_valid_env_name("FOO_BAR2"));
+        assert!(is_valid_env_name("_X"));
+        assert!(!is_valid_env_name("foo"));
+        assert!(!is_valid_env_name("2FOO"));
+        assert!(!is_valid_env_name("FOO-BAR"));
+        assert!(!is_valid_env_name(""));
+    }
+
+    #[test]
+    fn relative_path_rejected() {
+        let a = tmp("relpath", "compositor.path = mango\n");
+        let (cfg, warns) = Config::load_from(std::slice::from_ref(&a));
+        assert_eq!(cfg.compositor_path, PathBuf::from("/usr/bin/mango"));
+        assert_eq!(warns.len(), 1);
+        std::fs::remove_file(a).unwrap();
+    }
+}

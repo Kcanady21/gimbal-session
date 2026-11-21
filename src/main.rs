@@ -1,0 +1,931 @@
+//! gimbal-session: the session manager for Mango.
+//!
+//! S1 implements start, stop, status, the internal finalize/watch/exec-fd3
+//! helpers, and selftest. `app` and `check-update` are S2/S3.
+
+mod compositor;
+mod config;
+mod env;
+mod fallback;
+mod fdpass;
+mod logind;
+mod logging;
+mod selftest;
+mod units;
+
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{FlockOperation, Mode};
+
+use rustix::process::{Pid, PidfdFlags, Signal, Uid, kill_process, pidfd_open, test_kill_process};
+
+use crate::compositor::mango;
+use crate::config::Config;
+use crate::env::Record;
+use crate::units::{MANGO_UNIT, PRE_TARGET, SESSION_TARGET, WATCHER_UNIT};
+
+/// Internal switch used only by `selftest` when it spawns a real `start`.
+/// Honoured only when the canary's `/etc/gimbal-session/selftest-allowed`
+/// exists.
+pub const SELFTEST_ENV: &str = "GIMBAL_SESSION_SKIP_LOGIND_CHECK";
+pub const SELFTEST_ALLOWED: &str = "/etc/gimbal-session/selftest-allowed";
+
+const FINALIZE_MAX: usize = 64 * 1024;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    match command {
+        Some("start") if args.len() == 1 => cmd_start(),
+        Some("stop") if args.len() == 1 => cmd_stop(),
+        Some("status") if args.len() == 1 => cmd_status(),
+        Some("selftest") if args.len() == 1 => selftest::run(),
+        Some("finalize") if args.len() == 1 => cmd_finalize(),
+        Some("watch") if args.len() == 2 => match args[1].parse::<i32>() {
+            Ok(pid) if pid > 0 => cmd_watch(pid),
+            _ => usage("watch needs a positive PID"),
+        },
+        Some("exec-fd3") if args.len() >= 3 => ExitCode::from(mango::exec_fd3(&args[1..])),
+        Some("app") => not_implemented("app", "S2"),
+        Some("check-update") => not_implemented("check-update", "S3"),
+        Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        None => usage("missing subcommand"),
+        Some(other) => usage(&format!("unknown subcommand or arguments: {other}")),
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "usage: gimbal-session start | stop | status | selftest\n\
+         internal: finalize | watch <pid> | exec-fd3 <fifo> <program> [args...]"
+    );
+}
+
+fn usage(message: &str) -> ExitCode {
+    eprintln!("gimbal-session: error: {message}");
+    print_usage();
+    ExitCode::from(2)
+}
+
+fn not_implemented(name: &str, phase: &str) -> ExitCode {
+    eprintln!("gimbal-session: {name} is not implemented until {phase}");
+    ExitCode::from(2)
+}
+
+fn failure(message: &str) -> ExitCode {
+    logging::error(message);
+    ExitCode::FAILURE
+}
+
+fn load_config() -> Config {
+    let (cfg, warnings) = Config::load();
+    for warning in warnings {
+        logging::warn(&warning);
+    }
+    cfg
+}
+
+fn selftest_allowed() -> bool {
+    Path::new(SELFTEST_ALLOWED).is_file()
+}
+
+fn process_alive(pid: i32) -> bool {
+    match Pid::from_raw(pid) {
+        Some(pid) => test_kill_process(pid).is_ok(),
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// start
+
+fn cmd_start() -> ExitCode {
+    let cfg = load_config();
+    logging::info(&format!(
+        "compositor argv: {}",
+        mango::describe_argv(&cfg.compositor_path)
+    ));
+    let dir = env::session_dir();
+    if let Err(err) = env::prepare_session_dir(&dir) {
+        return failure(&format!("cannot prepare session directory: {err}"));
+    }
+
+    // 1. Stale state: under linger the runtime dir survives logout.
+    match env::read_record(&env::record_path()) {
+        Ok(Some(record)) => {
+            if process_alive(record.start_pid) {
+                return failure("another gimbal-session start is already running");
+            }
+            logging::info("found a stale teardown record; tearing it down first");
+            if let Err(err) = teardown(Origin::Stale) {
+                logging::warn(&format!("stale teardown failed: {err}"));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => logging::warn(&format!("cannot read teardown record: {err}")),
+    }
+
+    // 2. Refuse a second graphical session.
+    if std::env::var(SELFTEST_ENV).as_deref() == Ok("1") && selftest_allowed() {
+        logging::info("selftest mode: logind check skipped");
+    } else {
+        match logind::connection() {
+            Ok(conn) => match logind::check(&conn) {
+                Ok(check) => {
+                    if check.is_conflict() {
+                        let ids: Vec<String> = check
+                            .conflicts
+                            .iter()
+                            .map(|s| format!("{} ({}, {})", s.id, s.kind, s.state))
+                            .collect();
+                        return failure(&format!(
+                            "another graphical session is active for this user: {}; not starting a second one",
+                            ids.join(", ")
+                        ));
+                    }
+                    if let Some(own) = &check.own {
+                        logging::info(&format!(
+                            "logind session {} type={} class={} state={}",
+                            own.id, own.kind, own.class, own.state
+                        ));
+                    } else {
+                        logging::warn("logind does not know this process's session");
+                    }
+                }
+                Err(err) => logging::warn(&format!("logind check failed: {err}")),
+            },
+            Err(err) => return failure(&format!("cannot reach logind: {err}")),
+        }
+    }
+
+    // 3. After two consecutive failures, go straight to fallback.
+    let marker = fallback::state_path();
+    let state = fallback::read(&marker);
+    if state.should_skip_managed() {
+        let reason = state.last_failure_reason().unwrap_or("unknown");
+        logging::warn(&format!(
+            "{} managed starts failed in a row (last: {reason}); going straight to fallback",
+            state.count
+        ));
+        fallback::exec_fallback(&cfg.fallback_path);
+    }
+
+    // 4. The bindpid watcher comes first, so a crash from here on is covered.
+    let manager = match units::Manager::connect() {
+        Ok(manager) => manager,
+        Err(err) => {
+            logging::warn(&format!("cannot connect to the user manager: {err}"));
+            return start_failed(&cfg, "the systemd user manager is unreachable");
+        }
+    };
+    if let Err(err) = start_watcher(&manager) {
+        logging::warn(&format!("cannot start the bindpid watcher: {err}"));
+    }
+
+    // 5. Preparatory target.
+    if let Err(err) = manager.start_unit(PRE_TARGET) {
+        return start_failed(&cfg, &format!("{PRE_TARGET} failed to start: {err}"));
+    }
+
+    // 6. Mango as a transient service, with a readiness FIFO for `-r`.
+    let session = match Prepared::new(&cfg) {
+        Ok(session) => session,
+        Err(err) => return start_failed(&cfg, &format!("cannot prepare readiness: {err}")),
+    };
+
+    // 7 + 8. Wait for the `-r` byte and one valid finalize.
+    let finalized = match session.wait_for_ready(&manager, &cfg) {
+        Ok(vars) => vars,
+        Err(reason) => return start_failed(&cfg, &reason),
+    };
+
+    // 9 + 10. Import, record, then the session target.
+    if let Err(err) = import_environment(&manager, &finalized, &cfg) {
+        return start_failed(&cfg, &format!("environment import failed: {err}"));
+    }
+    if let Err(err) = manager.start_unit(SESSION_TARGET) {
+        return start_failed(&cfg, &format!("{SESSION_TARGET} failed to start: {err}"));
+    }
+
+    // 11. Ready.
+    let failures = state.failures_since_success();
+    if let Err(err) = fallback::record_success(&marker) {
+        logging::warn(&format!("cannot update fallback marker: {err}"));
+    }
+    logging::info(&format!(
+        "ready: {} names imported, {} active",
+        finalized.len(),
+        SESSION_TARGET
+    ));
+    if failures > 0 {
+        let reason = state.last_failure_reason().unwrap_or("unknown").to_string();
+        std::thread::spawn(move || {
+            if let Ok(manager) = units::Manager::connect() {
+                manager.notify(
+                    "Gimbal session recovered",
+                    &format!(
+                        "The managed session failed {failures} time(s) before this one. Last reason: {reason}."
+                    ),
+                );
+            }
+        });
+    }
+
+    // Wait for Mango to stop, then tear down. A crash here is the watcher's
+    // job; a `stop` signal also ends this process and the watcher cleans up.
+    match manager.unit_main_pid(MANGO_UNIT) {
+        Ok(Some(pid)) => {
+            if let Ok(pidfd) = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()) {
+                wait_forever(pidfd);
+            }
+        }
+        Ok(None) => logging::warn("Mango is already gone after readiness"),
+        Err(err) => logging::warn(&format!("cannot read Mango's main PID: {err}")),
+    }
+
+    if let Err(err) = teardown(Origin::Start) {
+        logging::warn(&format!("teardown failed: {err}"));
+    }
+    ExitCode::SUCCESS
+}
+
+fn start_watcher(manager: &units::Manager) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let args = vec!["watch".to_string(), std::process::id().to_string()];
+    let exec = units::exec_start(&exe, &args)?;
+    let mut environment = Vec::new();
+    for name in [
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "PATH",
+        "HOME",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            environment.push((name.to_string(), value));
+        }
+    }
+    let props = units::base_service_properties(
+        "gimbal-session bindpid watcher",
+        exec,
+        &environment,
+        None,
+    );
+    manager.start_transient(WATCHER_UNIT, props)
+}
+
+fn start_failed(cfg: &Config, reason: &str) -> ExitCode {
+    logging::error(&format!("managed start failed before readiness: {reason}"));
+    if let Err(err) = teardown(Origin::Start) {
+        logging::warn(&format!("teardown after failed start: {err}"));
+    }
+    let marker = fallback::state_path();
+    if let Err(err) = fallback::record_failure(&marker, reason) {
+        logging::warn(&format!("cannot update fallback marker: {err}"));
+    }
+    logging::warn(&format!(
+        "falling back to {}",
+        cfg.fallback_path.display()
+    ));
+    fallback::exec_fallback(&cfg.fallback_path);
+}
+
+pub(crate) fn import_environment(
+    manager: &units::Manager,
+    finalized: &[(String, String)],
+    cfg: &Config,
+) -> Result<Record, String> {
+    let allow = cfg.allowlist();
+    let filtered: Vec<(String, String)> = finalized
+        .iter()
+        .filter(|(name, value)| allow.contains(name) && env::sanitize(name, value))
+        .cloned()
+        .collect();
+    let manager_env = manager.environment()?;
+    let record = Record::new(MANGO_UNIT, std::process::id() as i32, &manager_env, &filtered);
+    // The record must exist before anything changes.
+    env::write_record(&env::record_path(), &record)
+        .map_err(|e| format!("cannot write teardown record: {e}"))?;
+    manager.set_environment(&filtered)?;
+    if let Err(err) = manager.set_activation_environment(&filtered) {
+        logging::warn(&format!("D-Bus activation environment: {err}"));
+    }
+    logging::info(&format!(
+        "imported {} names: {}",
+        filtered.len(),
+        filtered
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    Ok(record)
+}
+
+/// Mango's readiness FIFO and finalize socket, created before the unit starts.
+struct Prepared {
+    fifo: std::path::PathBuf,
+    ready: OwnedFd,
+    listener: UnixListener,
+}
+
+impl Prepared {
+    fn new(cfg: &Config) -> Result<Self, String> {
+        let dir = env::session_dir();
+        env::prepare_session_dir(&dir).map_err(|e| format!("session directory: {e}"))?;
+        let fifo = env::ready_fifo_path();
+        mango::create_ready_fifo(&fifo).map_err(|e| format!("FIFO: {e}"))?;
+        let ready = mango::open_ready_fifo(&fifo).map_err(|e| format!("FIFO read end: {e}"))?;
+
+        let socket = env::socket_path();
+        let _ = std::fs::remove_file(&socket);
+        let old = rustix::process::umask(Mode::from_bits_truncate(0o077));
+        let listener = UnixListener::bind(&socket);
+        rustix::process::umask(old);
+        let listener = listener.map_err(|e| format!("finalize socket: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("finalize socket: {e}"))?;
+
+        let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+        let props = mango::unit_properties(&fifo, &cfg.compositor_path)?;
+        manager.start_transient(MANGO_UNIT, props)?;
+        Ok(Self {
+            fifo,
+            ready,
+            listener,
+        })
+    }
+
+    fn wait_for_ready(
+        &self,
+        manager: &units::Manager,
+        cfg: &Config,
+    ) -> Result<Vec<(String, String)>, String> {
+        let main_pid = match manager.unit_main_pid(MANGO_UNIT) {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return Err("Mango exited before readiness".into()),
+            Err(err) => return Err(format!("cannot read Mango's main PID: {err}")),
+        };
+        let pidfd = pidfd_open(
+            Pid::from_raw(main_pid).ok_or("bad Mango PID")?,
+            PidfdFlags::empty(),
+        )
+        .map_err(|err| format!("pidfd for Mango: {err}"))?;
+
+        let deadline = Instant::now() + cfg.ready_timeout;
+        let allow = cfg.allowlist();
+        let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let uid = rustix::process::geteuid();
+
+        let mut got_byte = false;
+        let mut finalized: Option<Vec<(String, String)>> = None;
+        let mut attempts = 0usize;
+
+        while !(got_byte && finalized.is_some()) {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out after {}s waiting for {}",
+                    cfg.ready_timeout.as_secs(),
+                    if got_byte {
+                        "the finalize handshake"
+                    } else {
+                        "Mango's readiness byte"
+                    }
+                ));
+            }
+            let remaining = deadline - now;
+            let timeout = Timespec {
+                tv_sec: remaining.as_secs() as i64,
+                tv_nsec: remaining.subsec_nanos() as i64,
+            };
+
+            let ready_fd = self.ready.as_fd();
+            let pidfd_ref = pidfd.as_fd();
+            let listener_fd = self.listener.as_fd();
+            let mut fds = Vec::with_capacity(3);
+            if !got_byte {
+                fds.push(PollFd::new(&ready_fd, PollFlags::IN | PollFlags::HUP));
+            }
+            if finalized.is_none() {
+                fds.push(PollFd::new(&listener_fd, PollFlags::IN));
+            }
+            fds.push(PollFd::new(&pidfd_ref, PollFlags::IN));
+
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(err) if err == rustix::io::Errno::INTR => continue,
+                Err(err) => return Err(format!("poll: {err}")),
+            }
+
+            let mut index = 0;
+            let pid_index = fds.len() - 1;
+            if !got_byte {
+                let revents = fds[index].revents();
+                index += 1;
+                if revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                    let byte = read_ready_byte(self.ready.as_fd())?;
+                    if byte != b"\n" {
+                        return Err("readiness pipe carried unexpected data".into());
+                    }
+                    got_byte = true;
+                }
+            }
+            if finalized.is_none() && index < pid_index {
+                let revents = fds[index].revents();
+                if revents.contains(PollFlags::IN) {
+                    attempts += 1;
+                    match accept_finalize(
+                        &self.listener,
+                        main_pid,
+                        uid,
+                        &self_exe,
+                        &allow,
+                    ) {
+                        Ok(vars) => finalized = Some(vars),
+                        Err(err) => {
+                            logging::warn(&format!("rejected finalize: {err}"));
+                            if attempts >= 8 {
+                                return Err("too many invalid finalize attempts".into());
+                            }
+                        }
+                    }
+                }
+            }
+            if fds[pid_index].revents().intersects(PollFlags::IN | PollFlags::HUP) {
+                return Err("Mango exited before readiness completed".into());
+            }
+        }
+
+        // Readiness is complete; the socket must not accept anything else.
+        let _ = std::fs::remove_file(env::socket_path());
+        let _ = std::fs::remove_file(&self.fifo);
+        Ok(finalized.unwrap_or_default())
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(env::socket_path());
+        let _ = std::fs::remove_file(&self.fifo);
+    }
+}
+
+fn read_ready_byte(fd: std::os::fd::BorrowedFd<'_>) -> Result<Vec<u8>, String> {
+    // `owned_fd` is borrowed: read without taking ownership.
+    let mut buf = [0u8; 16];
+    let result = rustix::io::read(fd, &mut buf);
+    match result {
+        Ok(0) => Err("readiness pipe closed without a byte".into()),
+        Ok(n) => Ok(buf[..n].to_vec()),
+        Err(err) if err == rustix::io::Errno::AGAIN => Err("readiness pipe not ready".into()),
+        Err(err) => Err(format!("readiness pipe: {err}")),
+    }
+}
+
+pub(crate) fn accept_finalize(
+    listener: &UnixListener,
+    mango_pid: i32,
+    expected_uid: Uid,
+    self_exe: &Path,
+    allow: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let fd = listener.as_fd();
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) => return Err("timed out waiting for a finalize connection".into()),
+        Ok(_) => {}
+        Err(err) if err == rustix::io::Errno::INTR => {
+            return Err("interrupted while waiting for finalize".into());
+        }
+        Err(err) => return Err(format!("poll on finalize socket: {err}")),
+    }
+    let (mut stream, _addr) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("accepted socket: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("accepted socket: {e}"))?;
+
+    let cred = rustix::net::sockopt::socket_peercred(&stream)
+        .map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    if cred.uid != expected_uid {
+        return Err("peer uid does not match".into());
+    }
+    let peer_pid = cred.pid.as_raw_pid();
+    if peer_pid <= 0 {
+        return Err("peer has no pid".into());
+    }
+    if !peer_descends_from(peer_pid, mango_pid, self_exe) {
+        return Err("peer is not a child of Mango".into());
+    }
+
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                if data.len() > FINALIZE_MAX {
+                    return Err("finalize message too large".into());
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(err) => return Err(format!("reading finalize message: {err}")),
+        }
+    }
+    parse_finalize(&data, allow)
+}
+
+/// `peer` must be Mango's own child, or one `/bin/sh` hop below it. dash does
+/// not exec a `-c` command in place, so `finalize` is normally a grandchild.
+fn peer_descends_from(peer: i32, mango: i32, self_exe: &Path) -> bool {
+    if !peer_exe_is(peer, self_exe) {
+        return false;
+    }
+    let Some(parent) = read_ppid(peer) else {
+        return false;
+    };
+    if parent == mango {
+        return true;
+    }
+    if is_shell(parent) {
+        return read_ppid(parent) == Some(mango);
+    }
+    false
+}
+
+fn peer_exe_is(pid: i32, expected: &Path) -> bool {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => match (path.canonicalize(), expected.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => path == expected,
+        },
+        Err(_) => false,
+    }
+}
+
+fn is_shell(pid: i32) -> bool {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => matches!(
+            path.to_str(),
+            Some("/usr/bin/dash") | Some("/bin/dash") | Some("/bin/sh") | Some("/usr/bin/sh") // shell-grep allow: detection only, never executed
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Read `PPid` from `/proc/<pid>/stat`. The comm field can contain spaces and
+/// parentheses, so parse after the last `)`.
+fn read_ppid(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &text[text.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn parse_finalize(data: &[u8], allow: &[String]) -> Result<Vec<(String, String)>, String> {
+    if data.is_empty() {
+        return Err("empty finalize message".into());
+    }
+    if !data.ends_with(&[0]) {
+        return Err("finalize message is not NUL terminated".into());
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in data[..data.len() - 1].split(|b| *b == 0) {
+        let text = std::str::from_utf8(item).map_err(|_| "finalize entry is not UTF-8")?;
+        let (name, value) = text
+            .split_once('=')
+            .ok_or("finalize entry is not NAME=VALUE")?;
+        if !allow.iter().any(|n| n == name) {
+            return Err(format!("name {name} is not allowlisted"));
+        }
+        if !env::sanitize(name, value) {
+            return Err(format!("name {name} failed validation"));
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!("name {name} appears twice"));
+        }
+        out.push((name.to_string(), value.to_string()));
+    }
+    if out.is_empty() {
+        return Err("finalize message has no allowed names".into());
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// finalize (internal, run by Mango's `-s`)
+
+fn cmd_finalize() -> ExitCode {
+    // stdin is Mango's status pipe. Close it at once, without reading.
+    fdpass::close_stdin();
+
+    let cfg = load_config();
+    let allow = cfg.allowlist();
+    let vars = config::collect_allowed(&allow);
+    let mut payload = Vec::new();
+    for (name, value) in &vars {
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(b'=');
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+    }
+    if payload.len() > FINALIZE_MAX {
+        return failure("finalize message would be too large");
+    }
+    if payload.is_empty() {
+        return failure("finalize has nothing to send");
+    }
+
+    let mut stream = match UnixStream::connect(env::socket_path()) {
+        Ok(stream) => stream,
+        Err(err) => return failure(&format!("cannot connect to start: {err}")),
+    };
+    if let Err(err) = stream.write_all(&payload) {
+        return failure(&format!("cannot send finalize: {err}"));
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// stop / teardown
+
+fn cmd_stop() -> ExitCode {
+    load_config();
+    let record = match env::read_record(&env::record_path()) {
+        Ok(record) => record,
+        Err(err) => return failure(&format!("cannot read teardown record: {err}")),
+    };
+    if let Some(record) = &record
+        && process_alive(record.start_pid)
+    {
+        logging::info("signalling the running start; it will tear down");
+        if let Some(pid) = Pid::from_raw(record.start_pid)
+            && let Err(err) = kill_process(pid, Signal::TERM)
+        {
+            return failure(&format!("cannot signal start: {err}"));
+        }
+        return ExitCode::SUCCESS;
+    }
+    match teardown(Origin::Stop) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => failure(&format!("teardown failed: {err}")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Start,
+    Stop,
+    Watcher,
+    Stale,
+    Selftest,
+}
+
+fn acquire_lock() -> Result<Option<std::fs::File>, String> {
+    let path = env::lock_path();
+    let file = match env::open_lock(&path) {
+        Ok(file) => file,
+        Err(err) => return Err(format!("cannot open teardown lock: {err}")),
+    };
+    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(err) => Err(format!("cannot take teardown lock: {err}")),
+    }
+}
+
+pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
+    let _lock = match acquire_lock()? {
+        Some(lock) => lock,
+        None => {
+            logging::info("teardown already in progress");
+            return Ok(());
+        }
+    };
+    let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+
+    // Hook point for S2: stop app scopes first.
+    stop_app_scopes_hook();
+
+    if let Err(err) = manager.stop_unit(SESSION_TARGET) {
+        logging::warn(&format!("stopping {SESSION_TARGET}: {err}"));
+    }
+
+    restore_environment(&manager)?;
+
+    if manager.unit_is_active(MANGO_UNIT)
+        && let Err(err) = manager.stop_unit(MANGO_UNIT)
+    {
+        logging::warn(&format!("stopping {MANGO_UNIT}: {err}"));
+    }
+    if let Err(err) = manager.stop_unit(PRE_TARGET) {
+        logging::warn(&format!("stopping {PRE_TARGET}: {err}"));
+    }
+
+    let _ = std::fs::remove_file(env::record_path());
+    let _ = std::fs::remove_file(env::socket_path());
+    let _ = std::fs::remove_file(env::ready_fifo_path());
+
+    if origin != Origin::Watcher
+        && let Err(err) = manager.stop_unit(WATCHER_UNIT)
+    {
+        logging::warn(&format!("stopping {WATCHER_UNIT}: {err}"));
+    }
+
+    let dir = env::session_dir();
+    let _ = std::fs::remove_dir(&dir);
+    logging::info("teardown complete");
+    Ok(())
+}
+
+fn stop_app_scopes_hook() {
+    // S2: stop `app-graphical.slice` scopes here, with a timeout, before the
+    // session targets go down.
+}
+
+fn restore_environment(manager: &units::Manager) -> Result<(), String> {
+    let record = match env::read_record(&env::record_path()) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(()),
+        Err(err) => return Err(format!("cannot read teardown record: {err}")),
+    };
+
+    let mut set = Vec::new();
+    let mut unset = Vec::new();
+    for (name, previous) in &record.entries {
+        match previous {
+            env::Previous::Value(value) => set.push((name.clone(), value.clone())),
+            env::Previous::Unset => unset.push(name.clone()),
+        }
+    }
+
+    if !set.is_empty() {
+        manager.set_environment(&set)?;
+    }
+    if !unset.is_empty() {
+        manager.unset_environment(&unset)?;
+    }
+    if !set.is_empty() || !unset.is_empty() {
+        let activation_set: Vec<(String, String)> = record
+            .entries
+            .iter()
+            .filter_map(|(name, previous)| match previous {
+                env::Previous::Value(value) => Some((name.clone(), value.clone())),
+                env::Previous::Unset => None,
+            })
+            .collect();
+        if let Err(err) = manager.set_activation_environment(&activation_set) {
+            logging::warn(&format!("restoring D-Bus activation environment: {err}"));
+        }
+        if let Err(err) = manager.unset_activation_environment(&unset) {
+            logging::warn(&format!("restoring D-Bus activation environment: {err}"));
+        }
+    }
+    logging::info(&format!(
+        "restored {} names: {}",
+        record.entries.len(),
+        record.names().join(" ")
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// watch (internal, the bindpid unit)
+
+fn cmd_watch(pid: i32) -> ExitCode {
+    load_config();
+    let Some(pid) = Pid::from_raw(pid) else {
+        return failure("watch needs a positive PID");
+    };
+    let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => {
+            logging::info("start is already gone; tearing down");
+            return match teardown(Origin::Watcher) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => failure(&format!("teardown failed: {err}")),
+            };
+        }
+        Err(err) => return failure(&format!("pidfd_open: {err}")),
+    };
+    wait_forever(pidfd);
+    logging::info("start ended; tearing down");
+    match teardown(Origin::Watcher) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => failure(&format!("teardown failed: {err}")),
+    }
+}
+
+fn wait_forever(pidfd: OwnedFd) {
+    loop {
+        let fd = pidfd.as_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::HUP)];
+        match poll(&mut fds, None) {
+            Ok(_) => return,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Selftest helper: start Mango exactly as `start` does, wait for the
+/// readiness byte and one valid finalize, then stop it. No environment import
+/// and no target is started, so test 3 can compare the manager state before
+/// and after.
+pub(crate) fn selftest_mango_only(cfg: &Config) -> Result<(), String> {
+    let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let prepared = Prepared::new(cfg)?;
+    let vars = prepared.wait_for_ready(&manager, cfg)?;
+    logging::info(&format!(
+        "selftest Mango ready with {} finalized names",
+        vars.len()
+    ));
+    let pid = manager
+        .unit_main_pid(MANGO_UNIT)?
+        .ok_or("Mango disappeared after readiness")?;
+    if let Some(pid) = Pid::from_raw(pid) {
+        let _ = kill_process(pid, Signal::TERM);
+    }
+    drop(prepared);
+    manager.wait_inactive(MANGO_UNIT, Duration::from_secs(15))
+}
+
+// ---------------------------------------------------------------------------
+// status
+fn cmd_status() -> ExitCode {
+    let cfg = load_config();
+    let record = match env::read_record(&env::record_path()) {
+        Ok(record) => record,
+        Err(err) => {
+            logging::warn(&format!("cannot read teardown record: {err}"));
+            None
+        }
+    };
+    let running = record
+        .as_ref()
+        .map(|r| process_alive(r.start_pid))
+        .unwrap_or(false);
+    println!("running: {}", if running { "yes" } else { "no" });
+    if let Some(record) = &record {
+        println!("start pid: {}", record.start_pid);
+        println!("mango unit: {}", record.unit);
+        println!("imported: {}", record.names().join(" "));
+        if !running {
+            println!("record: stale (start is gone)");
+        }
+    } else {
+        println!("record: none");
+    }
+    println!("mango unit: {MANGO_UNIT}");
+    if let Ok(manager) = units::Manager::connect() {
+        println!(
+            "mango state: {}",
+            manager
+                .unit_active_state(MANGO_UNIT)
+                .unwrap_or_else(|_| "not loaded".into())
+        );
+        println!(
+            "session target: {}",
+            manager
+                .unit_active_state(SESSION_TARGET)
+                .unwrap_or_else(|_| "not loaded".into())
+        );
+        if let Ok(env) = manager.environment() {
+            println!("manager environment: {} names", env.len());
+        }
+    }
+    let state = fallback::read(&fallback::state_path());
+    println!("fallback count: {}", state.count);
+    if let Some(reason) = state.last_failure_reason() {
+        println!("last fallback reason: {reason}");
+    }
+    println!("compositor: {}", cfg.compositor_path.display());
+    println!("fallback: {}", cfg.fallback_path.display());
+    ExitCode::SUCCESS
+}
