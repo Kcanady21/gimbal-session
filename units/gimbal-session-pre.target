@@ -1,0 +1,13 @@
+[Unit]
+# Started by `gimbal-session start` before the compositor unit.
+#
+# BindsTo= pulls in graphical-session-pre.target (which has
+# RefuseManualStart=yes) and makes this target stop with it.
+# PropagatesStopTo= makes stopping this target stop graphical-session-pre.target
+# as well, which is what teardown relies on.
+# Idea from uwsm: systemd/user/wayland-session-pre@.target
+Description=Gimbal session preparation
+Documentation=man:systemd.special(7)
+BindsTo=graphical-session-pre.target
+Before=graphical-session-pre.target
+PropagatesStopTo=graphical-session-pre.target

@@ -35,6 +35,7 @@ readonly MAX_UNIT_SIZE=$((64 * 1024))
 readonly MAX_RESULT_SIZE=$((8 * 1024 * 1024))
 readonly TIME_LIMIT=600
 readonly LOCK_FILE="/run/gimbal-session-canary.lock"
+readonly ACL_FILE="$RESULTS_ROOT/acl-uid"
 
 STAMP=""
 SNAP=""
@@ -221,6 +222,13 @@ cleanup_all() {
     fi
     if [ -n "$ACL_UID" ] && [ -e "$RENDER_BY_PATH" ]; then
         setfacl -x "u:$ACL_UID" "$RENDER_BY_PATH" 2>/dev/null || true
+        rm -f -- "$ACL_FILE"
+    elif [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
+        ACL_UID="$(cat "$ACL_FILE" 2>/dev/null || true)"
+        if [ -n "$ACL_UID" ]; then
+            setfacl -x "u:$ACL_UID" "$RENDER_BY_PATH" 2>/dev/null || true
+        fi
+        rm -f -- "$ACL_FILE"
     fi
     if [ -n "$SNAP" ]; then
         delete_snapshot "$SNAP" || true
@@ -231,19 +239,31 @@ cleanup_all() {
         log "WARNING: a gimbal-canary machine or snapshot is still present"
     fi
     if [ -n "$STAGING" ] && safe_staging_path "$STAGING"; then
-        if [ -n "$RESULTS" ] && [ -f "$STAGING/canary.log" ]; then
+        if [ -n "$RESULTS" ] && [ -f "$STAGING/canary.log" ] &&
+            [ "$(stat -c %s "$STAGING/canary.log")" -le "$MAX_RESULT_SIZE" ]; then
             install -m 0600 -o "$KYLE_USER" -g "$KYLE_USER" \
                 "$STAGING/canary.log" "$RESULTS/canary.log" 2>/dev/null || true
         fi
         rm -rf -- "$STAGING"
+        LOG_FILE=""
     fi
 }
 
 cleanup_command() {
     require_root
     mkdir -p "$RESULTS_ROOT"
+    chmod 0755 "$RESULTS_ROOT"
     LOG_FILE="$RESULTS_ROOT/cleanup.log"
     log "cleanup: starting"
+    if [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
+        local acl_uid
+        acl_uid="$(cat "$ACL_FILE" 2>/dev/null || true)"
+        if [ -n "$acl_uid" ]; then
+            setfacl -x "u:$acl_uid" "$RENDER_BY_PATH" 2>/dev/null || true
+            log "removed render node ACL for uid $acl_uid"
+        fi
+        rm -f -- "$ACL_FILE"
+    fi
     local name path
     while IFS= read -r name; do
         [ -n "$name" ] || continue
@@ -315,6 +335,7 @@ create_dirs() {
 
     mkdir -p "$MACHINES_DIR"
     mkdir -p "$RESULTS_ROOT"
+    chmod 0755 "$RESULTS_ROOT"
     mkdir -m 0777 "$STAGING"
     mkdir -m 0700 "$RESULTS"
     chown "$KYLE_USER:$KYLE_USER" "$RESULTS"
@@ -580,6 +601,8 @@ setup_render_acl() {
     log "container gs uid $gs_uid maps to host uid $host_uid"
     setfacl -m "u:$host_uid:rw" "$node" || die "cannot set the render node ACL"
     ACL_UID="$host_uid"
+    printf '%s\n' "$host_uid" > "$ACL_FILE"
+    chmod 0600 "$ACL_FILE"
     log "granted a temporary ACL on $node to uid $host_uid"
 }
 
@@ -700,6 +723,14 @@ run_command() {
 # `cleanup` command prints.
 cleanup_command_quiet() {
     local name path
+    if [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
+        local acl_uid
+        acl_uid="$(cat "$ACL_FILE" 2>/dev/null || true)"
+        if [ -n "$acl_uid" ]; then
+            setfacl -x "u:$acl_uid" "$RENDER_BY_PATH" 2>/dev/null || true
+        fi
+        rm -f -- "$ACL_FILE"
+    fi
     while IFS= read -r name; do
         [ -n "$name" ] || continue
         stop_machine "$name"

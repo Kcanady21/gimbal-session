@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::block_on;
+use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 const LOGIND: &str = "org.freedesktop.login1";
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
@@ -48,19 +48,19 @@ impl Check {
 }
 
 pub fn connection() -> Result<Connection, String> {
-    Connection::system().map_err(|e| format!("system bus: {e}"))
+    block_on(Connection::system()).map_err(|e| format!("system bus: {e}"))
 }
 
 /// Find our own session: `GetSessionByPID`, then `XDG_SESSION_ID`.
 pub fn own_session(conn: &Connection) -> Result<Option<SessionInfo>, String> {
     let own_pid = std::process::id();
-    let reply = conn.call_method(
+    let reply = block_on(conn.call_method(
         Some(LOGIND),
         LOGIND_PATH,
         Some(MANAGER),
         "GetSessionByPID",
         &(own_pid,),
-    );
+    ));
     let path = match reply {
         Ok(reply) => reply
             .body()
@@ -68,9 +68,14 @@ pub fn own_session(conn: &Connection) -> Result<Option<SessionInfo>, String> {
             .map_err(|e| format!("GetSessionByPID reply: {e}"))?,
         Err(_) => match std::env::var("XDG_SESSION_ID") {
             Ok(id) if !id.is_empty() => {
-                let reply = conn
-                    .call_method(Some(LOGIND), LOGIND_PATH, Some(MANAGER), "GetSession", &(id.as_str(),))
-                    .map_err(|e| format!("GetSession: {e}"))?;
+                let reply = block_on(conn.call_method(
+                    Some(LOGIND),
+                    LOGIND_PATH,
+                    Some(MANAGER),
+                    "GetSession",
+                    &(id.as_str(),),
+                ))
+                .map_err(|e| format!("GetSession: {e}"))?;
                 reply
                     .body()
                     .deserialize::<OwnedObjectPath>()
@@ -84,9 +89,14 @@ pub fn own_session(conn: &Connection) -> Result<Option<SessionInfo>, String> {
 }
 
 pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, String> {
-    let reply = conn
-        .call_method(Some(LOGIND), LOGIND_PATH, Some(MANAGER), "ListSessions", &())
-        .map_err(|e| format!("ListSessions: {e}"))?;
+    let reply = block_on(conn.call_method(
+        Some(LOGIND),
+        LOGIND_PATH,
+        Some(MANAGER),
+        "ListSessions",
+        &(),
+    ))
+    .map_err(|e| format!("ListSessions: {e}"))?;
     let list: Vec<(String, u32, String, String, OwnedObjectPath)> = reply
         .body()
         .deserialize()
@@ -97,16 +107,15 @@ pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, String> {
 }
 
 fn session_info(conn: &Connection, path: &OwnedObjectPath) -> Result<SessionInfo, String> {
-    let reply = conn
-        .call_method(
-            Some(LOGIND),
-            path.as_str(),
-            Some(PROPERTIES),
-            "GetAll",
-            &(SESSION,),
-        )
-        .map_err(|e| format!("GetAll {path}: {e}"))?;
-    let values: HashMap<String, OwnedValue> = reply
+    let reply = block_on(conn.call_method(
+        Some(LOGIND),
+        path.as_str(),
+        Some(PROPERTIES),
+        "GetAll",
+        &(SESSION,),
+    ))
+    .map_err(|e| format!("GetAll {path}: {e}"))?;
+    let values: HashMap<String, OwnedVariant> = reply
         .body()
         .deserialize()
         .map_err(|e| format!("GetAll reply: {e}"))?;

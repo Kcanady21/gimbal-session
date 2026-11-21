@@ -134,6 +134,17 @@ fn cmd_start() -> ExitCode {
         Err(err) => logging::warn(&format!("cannot read teardown record: {err}")),
     }
 
+    // Refuse a second start even before a teardown record exists.
+    if let Ok(Some(pid)) = env::read_start_pid()
+        && process_alive(pid)
+        && pid != std::process::id() as i32
+    {
+        return failure("another gimbal-session start is already running");
+    }
+    if let Err(err) = env::write_start_pid(std::process::id() as i32) {
+        logging::warn(&format!("cannot write start pid: {err}"));
+    }
+
     // 2. Refuse a second graphical session.
     if std::env::var(SELFTEST_ENV).as_deref() == Ok("1") && selftest_allowed() {
         logging::info("selftest mode: logind check skipped");
@@ -147,6 +158,7 @@ fn cmd_start() -> ExitCode {
                             .iter()
                             .map(|s| format!("{} ({}, {})", s.id, s.kind, s.state))
                             .collect();
+                        let _ = std::fs::remove_file(env::start_pid_path());
                         return failure(&format!(
                             "another graphical session is active for this user: {}; not starting a second one",
                             ids.join(", ")
@@ -176,6 +188,7 @@ fn cmd_start() -> ExitCode {
             "{} managed starts failed in a row (last: {reason}); going straight to fallback",
             state.count
         ));
+        let _ = std::fs::remove_file(env::start_pid_path());
         fallback::exec_fallback(&cfg.fallback_path);
     }
 
@@ -681,11 +694,14 @@ fn cmd_stop() -> ExitCode {
         Ok(record) => record,
         Err(err) => return failure(&format!("cannot read teardown record: {err}")),
     };
-    if let Some(record) = &record
-        && process_alive(record.start_pid)
-    {
+    let running = record
+        .as_ref()
+        .map(|record| record.start_pid)
+        .filter(|pid| process_alive(*pid))
+        .or_else(|| env::read_start_pid().ok().flatten().filter(|pid| process_alive(*pid)));
+    if let Some(pid) = running {
         logging::info("signalling the running start; it will tear down");
-        if let Some(pid) = Pid::from_raw(record.start_pid)
+        if let Some(pid) = Pid::from_raw(pid)
             && let Err(err) = kill_process(pid, Signal::TERM)
         {
             return failure(&format!("cannot signal start: {err}"));
@@ -728,7 +744,13 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
             return Ok(());
         }
     };
-    let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let manager = match units::Manager::connect() {
+        Ok(manager) => manager,
+        Err(err) => {
+            remove_runtime_files();
+            return Err(format!("user manager: {err}"));
+        }
+    };
 
     // Hook point for S2: stop app scopes first.
     stop_app_scopes_hook();
@@ -748,9 +770,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
         logging::warn(&format!("stopping {PRE_TARGET}: {err}"));
     }
 
-    let _ = std::fs::remove_file(env::record_path());
-    let _ = std::fs::remove_file(env::socket_path());
-    let _ = std::fs::remove_file(env::ready_fifo_path());
+    remove_runtime_files();
 
     if origin != Origin::Watcher
         && let Err(err) = manager.stop_unit(WATCHER_UNIT)
@@ -762,6 +782,13 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     let _ = std::fs::remove_dir(&dir);
     logging::info("teardown complete");
     Ok(())
+}
+
+fn remove_runtime_files() {
+    let _ = std::fs::remove_file(env::record_path());
+    let _ = std::fs::remove_file(env::start_pid_path());
+    let _ = std::fs::remove_file(env::socket_path());
+    let _ = std::fs::remove_file(env::ready_fifo_path());
 }
 
 fn stop_app_scopes_hook() {
@@ -893,14 +920,19 @@ fn cmd_status() -> ExitCode {
         .unwrap_or(false);
     println!("running: {}", if running { "yes" } else { "no" });
     if let Some(record) = &record {
-        println!("start pid: {}", record.start_pid);
-        println!("mango unit: {}", record.unit);
+        println!("record start pid: {}", record.start_pid);
+        println!("record mango unit: {}", record.unit);
         println!("imported: {}", record.names().join(" "));
         if !running {
             println!("record: stale (start is gone)");
         }
     } else {
         println!("record: none");
+    }
+    if let Ok(Some(pid)) = env::read_start_pid()
+        && process_alive(pid)
+    {
+        println!("start pid: {pid}");
     }
     println!("mango unit: {MANGO_UNIT}");
     if let Ok(manager) = units::Manager::connect() {

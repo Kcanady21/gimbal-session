@@ -1,0 +1,14 @@
+[Unit]
+# Started by `gimbal-session start` only after Mango's readiness byte and a
+# valid finalize handshake arrived.
+#
+# BindsTo= pulls in graphical-session.target (which has RefuseManualStart=yes),
+# Before= orders this target ahead of it, and PropagatesStopTo= makes stopping
+# this target stop graphical-session.target too. Teardown stops this target and
+# the whole graphical session follows.
+# Idea from uwsm: systemd/user/wayland-session@.target
+Description=Gimbal graphical session
+Documentation=man:systemd.special(7)
+BindsTo=graphical-session.target
+Before=graphical-session.target
+PropagatesStopTo=graphical-session.target

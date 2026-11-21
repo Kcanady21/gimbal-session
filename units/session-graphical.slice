@@ -1,0 +1,7 @@
+[Unit]
+# The compositor lives here. S1 ships the slice with no weights; S2 adds
+# CPUWeight/IOWeight and oomd preferences.
+Description=Gimbal session services slice
+Documentation=man:systemd.special(7) man:systemd.slice(5)
+PartOf=graphical-session.target
+After=graphical-session.target

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rustix::fs::{Mode, OFlags};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use crate::fdpass;
 use crate::units;
@@ -88,7 +88,7 @@ pub fn argv(fifo: &Path, compositor: &Path) -> Vec<String> {
 pub fn unit_properties(
     fifo: &Path,
     compositor: &Path,
-) -> Result<Vec<(String, Value<'static>)>, String> {
+) -> Result<Vec<(String, Variant<'static>)>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let args = argv(fifo, compositor);
     let exec = units::exec_start(&exe, &args)?;

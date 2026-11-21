@@ -40,6 +40,27 @@ pub fn lock_path() -> PathBuf {
     session_dir().join("teardown.lock")
 }
 
+/// Pid of the running `start`, written before the watcher exists so `stop`
+/// can signal it even before the teardown record has environment entries.
+pub fn start_pid_path() -> PathBuf {
+    session_dir().join("start.pid")
+}
+
+pub fn write_start_pid(pid: i32) -> io::Result<()> {
+    write_atomic(&start_pid_path(), format!("{pid}\n").as_bytes())
+}
+
+pub fn read_start_pid() -> io::Result<Option<i32>> {
+    let mut file = match open_nofollow(&start_pid_path(), false) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text.trim().parse().ok().filter(|pid| *pid > 0))
+}
+
 /// Create the session directory with mode 0700, refusing a symlink or a file
 /// owned by someone else.
 pub fn prepare_session_dir(path: &Path) -> io::Result<()> {

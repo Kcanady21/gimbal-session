@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::Connection;
-use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Signature, Structure, Value};
+use zbus::block_on;
+use zbus::{
+    Array, Connection, OwnedObjectPath, OwnedVariant, Signature, Structure, Variant,
+};
 
 use crate::logging;
 
@@ -31,8 +33,8 @@ pub struct Manager {
 
 impl Manager {
     pub fn connect() -> zbus::Result<Self> {
-        let connection = Connection::session()?;
-        let activation = Connection::session()?;
+        let connection = block_on(Connection::session())?;
+        let activation = block_on(Connection::session())?;
         Ok(Self {
             connection,
             activation,
@@ -44,10 +46,9 @@ impl Manager {
         path: &str,
         iface: &str,
         method: &str,
-        body: &(impl zbus::export::serde::Serialize + zbus::zvariant::DynamicType),
+        body: &(impl zbus::export::serde::Serialize + zbus::DynamicType),
     ) -> zbus::Result<zbus::Message> {
-        self.connection
-            .call_method(Some(SYSTEMD), path, Some(iface), method, body)
+        block_on(self.connection.call_method(Some(SYSTEMD), path, Some(iface), method, body))
     }
 
     /// Start a unit and wait until it reports `active`.
@@ -76,9 +77,9 @@ impl Manager {
     pub fn start_transient(
         &self,
         name: &str,
-        properties: Vec<(String, Value<'static>)>,
+        properties: Vec<(String, Variant<'static>)>,
     ) -> Result<(), String> {
-        let aux: Vec<(String, Vec<(String, Value<'static>)>)> = Vec::new();
+        let aux: Vec<(String, Vec<(String, Variant<'static>)>)> = Vec::new();
         self.call(
             SYSTEMD_PATH,
             MANAGER,
@@ -121,17 +122,15 @@ impl Manager {
     }
 
     fn property(&self, path: &str, iface: &str, name: &str) -> Result<String, String> {
-        let reply = self
-            .connection
-            .call_method(
-                Some(SYSTEMD),
-                path,
-                Some(PROPERTIES),
-                "Get",
-                &(iface, name),
-            )
-            .map_err(|e| format!("Get {iface}.{name}: {e}"))?;
-        let value: OwnedValue = reply
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            path,
+            Some(PROPERTIES),
+            "Get",
+            &(iface, name),
+        ))
+        .map_err(|e| format!("Get {iface}.{name}: {e}"))?;
+        let value: OwnedVariant = reply
             .body()
             .deserialize()
             .map_err(|e| format!("Get {name} reply: {e}"))?;
@@ -161,17 +160,15 @@ impl Manager {
     /// The manager's current `Environment=`, values included. The caller keeps
     /// these in the 0600 record only, never in logs.
     pub fn environment(&self) -> Result<BTreeMap<String, String>, String> {
-        let reply = self
-            .connection
-            .call_method(
-                Some(SYSTEMD),
-                SYSTEMD_PATH,
-                Some(PROPERTIES),
-                "Get",
-                &(MANAGER, "Environment"),
-            )
-            .map_err(|e| format!("Get Manager.Environment: {e}"))?;
-        let value: OwnedValue = reply
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            SYSTEMD_PATH,
+            Some(PROPERTIES),
+            "Get",
+            &(MANAGER, "Environment"),
+        ))
+        .map_err(|e| format!("Get Manager.Environment: {e}"))?;
+        let value: OwnedVariant = reply
             .body()
             .deserialize()
             .map_err(|e| format!("Manager.Environment reply: {e}"))?;
@@ -187,6 +184,9 @@ impl Manager {
     }
 
     pub fn set_environment(&self, values: &[(String, String)]) -> Result<(), String> {
+        if values.is_empty() {
+            return Ok(());
+        }
         let list: Vec<String> = values
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
@@ -197,6 +197,9 @@ impl Manager {
     }
 
     pub fn unset_environment(&self, names: &[String]) -> Result<(), String> {
+        if names.is_empty() {
+            return Ok(());
+        }
         self.call(SYSTEMD_PATH, MANAGER, "UnsetEnvironment", &(names,))
             .map(|_| ())
             .map_err(|e| format!("UnsetEnvironment: {e}"))
@@ -214,17 +217,19 @@ impl Manager {
     }
 
     pub fn set_activation_environment(&self, values: &[(String, String)]) -> Result<(), String> {
+        if values.is_empty() {
+            return Ok(());
+        }
         let map: BTreeMap<String, String> = values.iter().cloned().collect();
-        self.activation
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "UpdateActivationEnvironment",
-                &(map,),
-            )
-            .map(|_| ())
-            .map_err(|e| format!("UpdateActivationEnvironment: {e}"))
+        block_on(self.activation.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "UpdateActivationEnvironment",
+            &(map,),
+        ))
+        .map(|_| ())
+        .map_err(|e| format!("UpdateActivationEnvironment: {e}"))
     }
 
     pub fn unset_activation_environment(&self, names: &[String]) -> Result<(), String> {
@@ -241,15 +246,15 @@ impl Manager {
     pub fn notify(&self, summary: &str, body: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let hints: BTreeMap<String, Value<'static>> = BTreeMap::new();
+            let hints: BTreeMap<String, Variant<'static>> = BTreeMap::new();
             let actions: Vec<String> = Vec::new();
-            let result = self.activation.call_method(
+            let result = block_on(self.activation.call_method(
                 Some("org.freedesktop.Notifications"),
                 "/org/freedesktop/Notifications",
                 Some("org.freedesktop.Notifications"),
                 "Notify",
                 &("gimbal-session", 0u32, "", summary, body, actions, hints, 5000i32),
-            );
+            ));
             match result {
                 Ok(_) => return,
                 Err(err) => {
@@ -265,7 +270,7 @@ impl Manager {
 }
 
 /// Build the `ExecStart=` property for a transient service.
-pub fn exec_start(program: &Path, args: &[String]) -> Result<Value<'static>, String> {
+pub fn exec_start(program: &Path, args: &[String]) -> Result<Variant<'static>, String> {
     let signature = Signature::from_bytes(b"(sasbttttuii)")
         .map_err(|e| format!("ExecStart signature: {e}"))?;
     let mut array = Array::new(&signature);
@@ -286,34 +291,34 @@ pub fn exec_start(program: &Path, args: &[String]) -> Result<Value<'static>, Str
     );
     let structure = Structure::from(item);
     array
-        .append(Value::Structure(structure))
+        .append(Variant::Structure(structure))
         .map_err(|e| format!("ExecStart value: {e}"))?;
-    Ok(Value::Array(array))
+    Ok(Variant::Array(array))
 }
 
 /// The common properties every transient service we create gets.
 pub fn base_service_properties(
     description: &str,
-    exec: Value<'static>,
+    exec: Variant<'static>,
     environment: &[(String, String)],
     slice: Option<&str>,
-) -> Vec<(String, Value<'static>)> {
+) -> Vec<(String, Variant<'static>)> {
     let env: Vec<String> = environment
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
-    let mut props: Vec<(String, Value<'static>)> = vec![
-        ("Description".into(), Value::from(description.to_string())),
-        ("Type".into(), Value::from("exec")),
+    let mut props: Vec<(String, Variant<'static>)> = vec![
+        ("Description".into(), Variant::from(description.to_string())),
+        ("Type".into(), Variant::from("exec")),
         ("ExecStart".into(), exec),
-        ("Environment".into(), Value::from(env)),
-        ("SyslogIdentifier".into(), Value::from("gimbal-session")),
-        ("CollectMode".into(), Value::from("inactive-or-failed")),
+        ("Environment".into(), Variant::from(env)),
+        ("SyslogIdentifier".into(), Variant::from("gimbal-session")),
+        ("CollectMode".into(), Variant::from("inactive-or-failed")),
         // The compositor must never be restarted (design requirement 6).
-        ("Restart".into(), Value::from("no")),
+        ("Restart".into(), Variant::from("no")),
     ];
     if let Some(slice) = slice {
-        props.push(("Slice".into(), Value::from(slice.to_string())));
+        props.push(("Slice".into(), Variant::from(slice.to_string())));
     }
     props
 }
@@ -340,7 +345,7 @@ mod tests {
             &[("MANGO_NO_SESSION".into(), "1".into())],
             Some("session-graphical.slice"),
         );
-        let aux: Vec<(String, Vec<(String, Value<'static>)>)> = Vec::new();
+        let aux: Vec<(String, Vec<(String, Variant<'static>)>)> = Vec::new();
         let body = ("gimbal-mango.service", "replace", props, aux);
         assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
     }
