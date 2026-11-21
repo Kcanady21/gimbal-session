@@ -34,7 +34,6 @@ readonly MAX_BINARY_SIZE=$((64 * 1024 * 1024))
 readonly MAX_UNIT_SIZE=$((64 * 1024))
 readonly MAX_RESULT_SIZE=$((8 * 1024 * 1024))
 readonly TIME_LIMIT=600
-readonly LOCK_FILE="/run/gimbal-session-canary.lock"
 readonly ACL_FILE="$RESULTS_ROOT/acl-uid"
 
 STAMP=""
@@ -251,6 +250,7 @@ cleanup_all() {
 
 cleanup_command() {
     require_root
+    take_lock
     mkdir -p "$RESULTS_ROOT"
     chmod 0755 "$RESULTS_ROOT"
     LOG_FILE="$RESULTS_ROOT/cleanup.log"
@@ -316,7 +316,10 @@ check_inputs() {
 
 take_lock() {
     command -v flock > /dev/null 2>&1 || die "flock is required"
-    exec 9> "$LOCK_FILE"
+    mkdir -p "$MACHINES_DIR"
+    # Lock the machines directory itself: no extra lock file outside the
+    # allowed paths, and no symlink risk.
+    exec 9< "$MACHINES_DIR"
     if ! flock -n 9; then
         die "another gimbal-session-canary run is already in progress"
     fi
@@ -670,8 +673,15 @@ copy_results() {
 }
 
 start_watchdog() {
+    # Sleep in one-second steps so killing the watchdog leaves at most a
+    # short-lived `sleep 1`, not a 10-minute orphan.
     (
-        sleep "$TIME_LIMIT"
+        trap 'exit 0' TERM
+        elapsed=0
+        while [ "$elapsed" -lt "$TIME_LIMIT" ]; do
+            sleep 1
+            elapsed=$((elapsed + 1))
+        done
         printf 'gimbal-session-canary: overall time limit reached\n' >&2
         kill -TERM $$
     ) &

@@ -70,8 +70,9 @@ directories whose names start with the fixed prefix.
 Result directories under `/tmp/gimbal-s1-canary/` are kept.
 
 `run` starts by cleaning up old canary leftovers, so a crashed run does not
-block the next one. A `flock` on `/run/gimbal-session-canary.lock` prevents two
-runs at once.
+block the next one. A `flock` on the `/var/lib/machines` directory itself
+prevents two runs (or a run and a cleanup) at once, without creating a lock
+file outside the allowed paths.
 
 ## What the script may touch as root
 
