@@ -659,7 +659,7 @@ mod tests {
     fn start_transient_body_has_the_right_signature() {
         let exec = exec_start(
             Path::new("/usr/bin/gimbal-session"),
-            &["exec-fd3".into(), "/tmp/f".into(), "/usr/bin/mango".into()],
+            &["watch".into(), "1".into()],
         )
         .unwrap();
         let props = base_service_properties(
