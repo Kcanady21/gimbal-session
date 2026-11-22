@@ -829,6 +829,14 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     // Hook point for S2: stop app scopes first.
     stop_app_scopes_hook();
 
+    // The compositor lives in a slice that is `PartOf=graphical-session.target`,
+    // which the target stop below propagates to, so Mango may already be gone
+    // by the time its own StopUnit is reached. Record which, so a slow logout
+    // can be attributed to the target job or to the compositor (review D1).
+    if let Ok(state) = manager.unit_active_state(MANGO_UNIT) {
+        logging::info(&format!("{MANGO_UNIT} before the target stop: {state}"));
+    }
+
     if let Err(err) = manager.stop_unit(SESSION_TARGET) {
         logging::warn(&format!("stopping {SESSION_TARGET}: {err}"));
         errors.push(format!("stopping {SESSION_TARGET}: {err}"));

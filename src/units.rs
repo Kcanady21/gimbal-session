@@ -162,12 +162,17 @@ impl Manager {
     }
 
     /// Stop a unit and wait until it is gone. Only `NoSuchUnit` means
-    /// "already stopped"; every other method error is real.
+    /// "already stopped"; every other method error is real. That case says so
+    /// in the log: the compositor is often stopped by its slice before this
+    /// call, and a missing line would otherwise look like a skipped step.
     pub fn stop_unit(&self, name: &str) -> Result<(), String> {
         let mut stream = self.job_stream()?;
         let job = match self.call(SYSTEMD_PATH, MANAGER, "StopUnit", &(name, "replace")) {
             Ok(reply) => Self::reply_job(reply)?,
-            Err(err) if is_no_such_unit(&err) => return Ok(()),
+            Err(err) if is_no_such_unit(&err) => {
+                logging::info(&format!("StopUnit {name}: not loaded; nothing to stop"));
+                return Ok(());
+            }
             Err(err) => return Err(format!("StopUnit {name}: {err}")),
         };
         self.finish_job(
