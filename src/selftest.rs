@@ -1144,6 +1144,62 @@ fn write_desktop_stub(
     std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Read-only state dump for a 6e failure. `systemctl --user` runs as the
+/// selftest user and shares the manager the test is talking to.
+fn autostart_diagnostics(uid: u32) -> String {
+    let mut out = String::new();
+    let generated = PathBuf::from(format!("/run/user/{uid}/systemd/generator.late"));
+    out.push_str(&format!("generator.late {}:\n", generated.display()));
+    match std::fs::read_dir(&generated) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for name in names {
+                out.push_str(&format!("  {name}\n"));
+            }
+        }
+        Err(err) => out.push_str(&format!("  read: {err}\n")),
+    }
+    for args in [
+        vec![
+            "show",
+            AUTOSTART_TARGET,
+            "-p",
+            "ActiveState,SubState,Result,Job,Wants",
+        ],
+        vec![
+            "show",
+            SESSION_TARGET,
+            "-p",
+            "ActiveState,SubState,Result,Job,Wants",
+        ],
+        vec![
+            "list-units",
+            "--all",
+            "--no-legend",
+            "--no-pager",
+            "*autostart*",
+        ],
+    ] {
+        out.push_str(&format!("systemctl --user {}:\n", args.join(" ")));
+        match Command::new("/usr/bin/systemctl")
+            .arg("--user")
+            .args(&args)
+            .output()
+        {
+            Ok(output) => {
+                out.push_str(&String::from_utf8_lossy(&output.stdout));
+                out.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            Err(err) => out.push_str(&format!("  {err}\n")),
+        }
+    }
+    out
+}
+
 /// 6e: the autostart target starts after readiness, the GNOME-only stub
 /// skips, and teardown stops the recorder.
 fn test_autostart() -> Result<(), String> {
@@ -1186,8 +1242,27 @@ fn test_autostart() -> Result<(), String> {
     manager.daemon_reload()?;
     manager.stop_unit_bounded(AUTOSTART_TARGET, Duration::from_secs(5))?;
 
+    let run_unit = generated_autostart_unit("gimbal-selftest-autostart.desktop");
+    let run_state = manager.unit_active_state(&run_unit)?;
+    if run_state == "not loaded" {
+        return Err(format!(
+            "{run_unit} was not generated after daemon-reload; the generator never saw the stub\n{}",
+            autostart_diagnostics(uid)
+        ));
+    }
+    println!(
+        "  before start: {run_unit}={run_state}, {SESSION_TARGET}={}, {AUTOSTART_TARGET}={}",
+        manager.unit_active_state(SESSION_TARGET)?,
+        manager.unit_active_state(AUTOSTART_TARGET)?
+    );
+
     let mut session = StartSession::spawn("s6e")?;
     session.wait_ready(Duration::from_secs(40))?;
+    println!(
+        "  after ready: {SESSION_TARGET}={}, {AUTOSTART_TARGET}={}",
+        manager.unit_active_state(SESSION_TARGET)?,
+        manager.unit_active_state(AUTOSTART_TARGET)?
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let line = loop {
@@ -1198,8 +1273,9 @@ fn test_autostart() -> Result<(), String> {
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "the autostart stub did not run within 10 s; start log:\n{}",
-                std::fs::read_to_string(&session.log).unwrap_or_default()
+                "the autostart stub did not run within 10 s; start log:\n{}\n{}",
+                std::fs::read_to_string(&session.log).unwrap_or_default(),
+                autostart_diagnostics(uid)
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
