@@ -29,6 +29,11 @@ const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
+const SCOPE_IFACE: &str = "org.freedesktop.systemd1.Scope";
+const SLICE_IFACE: &str = "org.freedesktop.systemd1.Slice";
+const SOCKET_IFACE: &str = "org.freedesktop.systemd1.Socket";
+const MOUNT_IFACE: &str = "org.freedesktop.systemd1.Mount";
+const SWAP_IFACE: &str = "org.freedesktop.systemd1.Swap";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub const MANGO_UNIT: &str = "gimbal-mango.service";
@@ -358,7 +363,7 @@ impl Manager {
     }
 
     pub fn unit_control_group(&self, name: &str) -> Result<String, String> {
-        self.unit_property(name, UNIT_IFACE, "ControlGroup")
+        self.unit_property(name, cgroup_interface(name)?, "ControlGroup")
     }
 
     pub fn unit_managed_oom_preference(&self, name: &str) -> Result<String, String> {
@@ -652,6 +657,28 @@ fn main_pid_interface(name: &str) -> Result<&'static str, String> {
     }
 }
 
+/// Cgroup properties such as `ControlGroup` are also per-type, not on
+/// `Unit`: v259 registers the cgroup vtable under the unit's own interface
+/// (`src/core/dbus.c`, the `bus_unit_cgroup_find` fallback). Asking `Unit`
+/// answers `UnknownProperty` (Part B run 1).
+fn cgroup_interface(name: &str) -> Result<&'static str, String> {
+    if name.ends_with(".service") {
+        Ok(SERVICE_IFACE)
+    } else if name.ends_with(".scope") {
+        Ok(SCOPE_IFACE)
+    } else if name.ends_with(".slice") {
+        Ok(SLICE_IFACE)
+    } else if name.ends_with(".socket") {
+        Ok(SOCKET_IFACE)
+    } else if name.ends_with(".mount") {
+        Ok(MOUNT_IFACE)
+    } else if name.ends_with(".swap") {
+        Ok(SWAP_IFACE)
+    } else {
+        Err(format!("{name} has no cgroup context"))
+    }
+}
+
 fn job_removed(message: &zbus::Message, job: &str) -> Option<Result<String, String>> {
     let body = message.body();
     let (_, path, _unit, result) = body
@@ -755,6 +782,17 @@ mod tests {
             SERVICE_IFACE
         );
         assert!(main_pid_interface("gimbal-session.target").is_err());
+    }
+
+    #[test]
+    fn cgroup_properties_use_the_per_type_interface() {
+        assert_eq!(cgroup_interface("gimbal-mango.service").unwrap(), SERVICE_IFACE);
+        assert_eq!(
+            cgroup_interface("app-gimbal-sleeper-1234.scope").unwrap(),
+            SCOPE_IFACE
+        );
+        assert_eq!(cgroup_interface("app.slice").unwrap(), SLICE_IFACE);
+        assert!(cgroup_interface("gimbal-session.target").is_err());
     }
 
     #[test]
