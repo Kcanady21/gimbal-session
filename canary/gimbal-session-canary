@@ -802,10 +802,12 @@ setup_render_acl() {
         die "host uid $host_uid is outside the container's uid_map"
     fi
     log "container gs uid $GS_UID maps to host uid $host_uid"
-    setfacl -m "u:$host_uid:rw" "$node" || die "cannot set the render node ACL"
+    # Record the uid before applying the ACL, so an interrupt between the two
+    # still leaves cleanup the information it needs.
     ACL_UID="$host_uid"
     printf '%s\n' "$host_uid" > "$ACL_FILE"
     chmod 0600 "$ACL_FILE"
+    setfacl -m "u:$host_uid:rw" "$node" || die "cannot set the render node ACL"
     log "granted a temporary ACL on $node to uid $host_uid"
 }
 
