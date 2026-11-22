@@ -388,12 +388,19 @@ fn test_environment_restore() -> Result<(), String> {
     let watcher = watcher_unit(me.pid);
     crate::import_environment(&manager, &entries, &cfg, &me, &watcher)?;
 
+    let record_text = std::fs::read_to_string(env::record_path()).unwrap_or_default();
     crate::teardown(Origin::Selftest)?;
 
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
     let after = manager.environment_bytes()?;
     if before != after {
-        return Err("environment after teardown is not byte-identical".into());
+        return Err(format!(
+            "environment after teardown is not byte-identical:\n{}record:\n{before_record}before:\n{before_text}after:\n{after_text}",
+            line_diff(&before, &after),
+            before_record = record_text,
+            before_text = String::from_utf8_lossy(&before),
+            after_text = String::from_utf8_lossy(&after),
+        ));
     }
     println!("  {} bytes before and after", before.len());
 
@@ -870,12 +877,41 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     }
 }
 
+/// One `-`/`+` line per environment entry that differs, for a readable failure.
+fn line_diff(before: &[u8], after: &[u8]) -> String {
+    let before = String::from_utf8_lossy(before);
+    let after = String::from_utf8_lossy(after);
+    let before: Vec<&str> = before.lines().collect();
+    let after: Vec<&str> = after.lines().collect();
+    let mut out = String::new();
+    for line in &before {
+        if !after.contains(line) {
+            out.push_str(&format!("-{line}\n"));
+        }
+    }
+    for line in &after {
+        if !before.contains(line) {
+            out.push_str(&format!("+{line}\n"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn node(path: &str, usable: bool) -> (PathBuf, bool) {
         (PathBuf::from(path), usable)
+    }
+
+    #[test]
+    fn line_diff_reports_only_changed_entries() {
+        assert_eq!(
+            line_diff(b"A=1\nB=2\n", b"A=3\nB=2\n"),
+            "-A=1\n+A=3\n".to_string()
+        );
+        assert_eq!(line_diff(b"A=1\n", b"A=1\n"), "");
     }
 
     #[test]

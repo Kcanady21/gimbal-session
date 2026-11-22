@@ -451,25 +451,21 @@ fn job_removed(message: &zbus::Message, job: &str) -> Option<Result<String, Stri
 }
 
 /// Build the `ExecStart=` property for a transient service.
+///
+/// The property is *declared* as `a(sasbttttuii)` (the getter's type), but the
+/// transient setter accepts only the short `(sasb)` element: path, argv and
+/// ignore-failure. That is what `systemd-run` itself sends; a variant carrying
+/// the full ten fields is rejected with `System.Error.ENXIO: Failed to set
+/// unit properties: Unexpected message contents` (canary run 2). The fields
+/// left out are the ones we never set: timeouts, nice and oom all at default.
 pub fn exec_start(program: &Path, args: &[String]) -> Result<Variant<'static>, String> {
-    let signature = Signature::from_bytes(b"(sasbttttuii)")
+    let signature = Signature::from_bytes(b"(sasb)")
         .map_err(|e| format!("ExecStart signature: {e}"))?;
     let mut array = Array::new(&signature);
     let argv: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .collect();
-    let item = (
-        program.to_string_lossy().into_owned(),
-        argv,
-        false,
-        0u64,
-        0u64,
-        0u64,
-        0u64,
-        0u32,
-        0i32,
-        0i32,
-    );
+    let item = (program.to_string_lossy().into_owned(), argv, false);
     let structure = Structure::from(item);
     array
         .append(Variant::Structure(structure))
@@ -529,6 +525,14 @@ mod tests {
         let aux: Vec<(String, Vec<(String, Variant<'static>)>)> = Vec::new();
         let body = ("gimbal-mango.service", "replace", props, aux);
         assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
+    }
+
+    /// The transient setter only accepts `a(sasb)`; the full declared type is
+    /// rejected (canary run 2). Keep this pinned.
+    #[test]
+    fn exec_start_uses_the_short_transient_form() {
+        let exec = exec_start(Path::new("/usr/bin/gimbal-session"), &["watch".into()]).unwrap();
+        assert_eq!(exec.value_signature().to_string(), "a(sasb)");
     }
 
     #[test]

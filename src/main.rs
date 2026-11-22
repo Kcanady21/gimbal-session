@@ -795,6 +795,10 @@ fn acquire_lock() -> Result<Option<std::fs::File>, String> {
 }
 
 pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
+    // Teardown can run before any start created the directory (the selftest
+    // calls it ahead of its first start) and the lock lives inside it.
+    env::prepare_session_dir(&env::session_dir())
+        .map_err(|e| format!("session directory: {e}"))?;
     let _lock = match acquire_lock()? {
         Some(lock) => lock,
         None => {

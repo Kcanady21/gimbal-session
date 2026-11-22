@@ -128,16 +128,24 @@ fn session_info(conn: &Connection, path: &OwnedObjectPath) -> Result<SessionInfo
     };
     Ok(SessionInfo {
         id: get("Id")?,
-        uid: values
-            .get("User")
-            .cloned()
-            .ok_or("session has no User")?
-            .try_into()
-            .map_err(|e| format!("User: {e}"))?,
+        uid: user_uid(
+            values
+                .get("User")
+                .cloned()
+                .ok_or("session has no User")?,
+        )?,
         kind: get("Type")?,
         class: get("Class")?,
         state: get("State")?,
     })
+}
+
+/// `Session.User` is `(uo)`, the uid plus the user's object path, in current
+/// logind (checked on 259.9); it used to be a bare `u`.
+fn user_uid(value: OwnedVariant) -> Result<u32, String> {
+    let (uid, _path): (u32, OwnedObjectPath) =
+        value.try_into().map_err(|e| format!("User: {e}"))?;
+    Ok(uid)
 }
 
 /// Requirement 2: refuse if any *other* session of this uid is a live
@@ -153,4 +161,29 @@ pub fn check(conn: &Connection) -> Result<Check, String> {
         .filter(|s| s.is_graphical() && s.is_live())
         .collect();
     Ok(Check { own, conflicts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::Structure;
+
+    fn user_variant(uid: u32, path: &str) -> OwnedVariant {
+        let structure = Structure::from((uid, OwnedObjectPath::try_from(path).expect("object path")));
+        OwnedVariant::try_from(structure).expect("owned user value")
+    }
+
+    #[test]
+    fn user_property_is_a_uid_and_object_path() {
+        assert_eq!(
+            user_uid(user_variant(1000, "/org/freedesktop/login1/user/_1000")).unwrap(),
+            1000
+        );
+    }
+
+    #[test]
+    fn a_bare_uid_is_rejected_with_a_clear_message() {
+        let err = user_uid(OwnedVariant::from(1000u32)).unwrap_err();
+        assert!(err.starts_with("User: "), "{err}");
+    }
 }
