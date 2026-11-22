@@ -924,6 +924,11 @@ fn restore_environment(manager: &units::Manager) -> Result<(), String> {
     // "unset" there is an empty value, which would leave `NAME=` behind in the
     // manager environment (canary run 3). Restoring the manager last overwrites
     // that forward with the exact previous state.
+    //
+    // This order is only enough if the daemon's forwarded `SetEnvironment`
+    // reaches systemd before the reply to our `UpdateActivationEnvironment`.
+    // dbus-daemon, which the canary and Kyle's desktop run, does that, and
+    // test 4 passes repeatedly; dbus-broker has not been tested.
     if !set.is_empty() || !unset.is_empty() {
         let activation_set: Vec<(String, String)> = record
             .entries
