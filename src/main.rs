@@ -985,26 +985,41 @@ fn wait_forever(pidfd: OwnedFd) {
     }
 }
 
-/// Selftest helper: start Mango exactly as `start` does, wait for the
-/// readiness byte and one valid finalize, then stop it. No environment import
-/// and no target is started, so test 3 can compare the manager state before
-/// and after.
-pub(crate) fn selftest_mango_only(cfg: &Config) -> Result<(), String> {
-    let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
-    let prepared = Prepared::new(cfg)?;
-    let vars = prepared.wait_for_ready(&manager, cfg)?;
-    logging::info(&format!(
-        "selftest Mango ready with {} finalized names",
-        vars.len()
-    ));
-    let pid = manager
-        .unit_main_pid(MANGO_UNIT)?
-        .ok_or("Mango disappeared after readiness")?;
-    if let Some(pid) = Pid::from_raw(pid) {
-        let _ = kill_process(pid, Signal::TERM);
+/// Selftest helper: Mango started exactly as `start` starts it, but without
+/// the environment import and without the session target, so test 3 can
+/// compare the manager state while it runs.
+pub(crate) struct SelftestMango {
+    prepared: Prepared,
+}
+
+impl SelftestMango {
+    pub(crate) fn start(cfg: &Config) -> Result<Self, String> {
+        let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+        let prepared = Prepared::new(cfg)?;
+        let vars = prepared.wait_for_ready(&manager, cfg)?;
+        logging::info(&format!(
+            "selftest Mango ready with {} finalized names",
+            vars.len()
+        ));
+        Ok(Self { prepared })
     }
-    drop(prepared);
-    manager.wait_inactive(MANGO_UNIT, Duration::from_secs(15))
+
+    /// SIGTERM Mango and wait for the unit to go inactive. Returns the time
+    /// from the signal to inactive: this is the stop a real logout performs,
+    /// and it had never been measured (review D1).
+    pub(crate) fn stop(self) -> Result<Duration, String> {
+        let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+        let pid = manager
+            .unit_main_pid(MANGO_UNIT)?
+            .ok_or("Mango disappeared after readiness")?;
+        if let Some(pid) = Pid::from_raw(pid) {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+        let started = Instant::now();
+        let _prepared = self.prepared;
+        manager.wait_inactive(MANGO_UNIT, Duration::from_secs(15))?;
+        Ok(started.elapsed())
+    }
 }
 
 // ---------------------------------------------------------------------------

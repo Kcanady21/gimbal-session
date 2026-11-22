@@ -6,11 +6,14 @@
 //! snapshot has that file.
 
 use std::fs::File;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process};
 use zbus::Variant;
 
@@ -26,6 +29,26 @@ const FIXTURE_DIR: &str = "/usr/lib/gimbal-session/selftest";
 const NEVER_READY: &str = "/usr/lib/gimbal-session/selftest/never-ready";
 const EXIT_NOW: &str = "/usr/lib/gimbal-session/selftest/exit-now";
 const FALLBACK_RECORDER: &str = "/usr/lib/gimbal-session/selftest/fallback-recorder";
+
+/// One `start` child this selftest spawned, with the watcher unit that tears
+/// it down when it is signalled.
+///
+/// Teardown timings are the point of this (review D1). The start child's log
+/// lives under `$XDG_RUNTIME_DIR`, which a container discards; the watcher
+/// writes to the user journal instead, and that is who runs a `stop`
+/// teardown.
+struct StartLog {
+    path: PathBuf,
+    watcher: String,
+}
+
+static START_LOGS: Mutex<Vec<StartLog>> = Mutex::new(Vec::new());
+
+fn start_logs() -> MutexGuard<'static, Vec<StartLog>> {
+    START_LOGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn run() -> ExitCode {
     if !Path::new(SELFTEST_ALLOWED).is_file() {
@@ -60,6 +83,7 @@ pub fn run() -> ExitCode {
 
     let mut failed = 0;
     for (name, test) in tests {
+        let first_log = start_logs().len();
         match test() {
             Ok(()) => println!("PASS {name}"),
             Err(err) => {
@@ -68,6 +92,7 @@ pub fn run() -> ExitCode {
             }
         }
         cleanup();
+        print_start_logs(first_log);
     }
 
     restore_headless(headless);
@@ -88,6 +113,62 @@ fn cleanup() {
     let _ = std::fs::remove_file(env::socket_path());
     let _ = std::fs::remove_file(env::ready_fifo_path());
     std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Print the `start` children a test spawned, indented under its verdict: the
+/// log file, then the watcher unit's journal, which holds the teardown a real
+/// logout runs (review D1).
+fn print_start_logs(first: usize) {
+    let logs: Vec<(PathBuf, String)> = start_logs()[first..]
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.watcher.clone()))
+        .collect();
+    for (log, watcher) in logs {
+        let name = log
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("start log");
+        let text = match std::fs::read_to_string(&log) {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => "(empty)".into(),
+            Err(err) => format!("(unreadable: {err})"),
+        };
+        print_indented(&format!("--- {name} ---"), &text);
+        print_indented(
+            &format!("--- journal {watcher} ---"),
+            &unit_journal(&watcher),
+        );
+    }
+}
+
+/// The user journal of one unit, or a note that there is nothing to show.
+fn unit_journal(unit: &str) -> String {
+    match Command::new("/usr/bin/journalctl")
+        .args(["--user", "--unit", unit, "--no-pager", "-o", "cat"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if text.trim().is_empty() {
+                "(no entries)".into()
+            } else {
+                text
+            }
+        }
+        Ok(output) => format!(
+            "(journalctl exited with {}: {})",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(err) => format!("(cannot read the journal: {err})"),
+    }
+}
+
+fn print_indented(heading: &str, text: &str) {
+    println!("  {heading}");
+    for line in text.lines() {
+        println!("    {line}");
+    }
 }
 
 fn cfg() -> config::Config {
@@ -327,7 +408,33 @@ fn test_mango_isolated() -> Result<(), String> {
     let env_before = manager.environment_bytes()?;
     let targets_before = active_targets()?;
 
-    crate::selftest_mango_only(&cfg())?;
+    let mango = crate::SelftestMango::start(&cfg())?;
+
+    // Mango imports the environment and starts its target with `--no-block`
+    // unless MANGO_NO_SESSION is set, so a change it makes and undoes on exit
+    // would only show up after readiness. Give that asynchronous call a
+    // moment, then compare while Mango is still running (review D3).
+    std::thread::sleep(Duration::from_secs(1));
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let env_running = manager.environment_bytes()?;
+    let targets_running = active_targets()?;
+    if env_before != env_running {
+        return Err("the user manager environment changed after Mango became ready".into());
+    }
+    if targets_before != targets_running {
+        return Err("the active target list changed after Mango became ready".into());
+    }
+
+    let waited = mango.stop()?;
+    println!(
+        "  Mango went inactive {} ms after SIGTERM{}",
+        waited.as_millis(),
+        if waited > Duration::from_secs(2) {
+            " (over the 2 s bound)"
+        } else {
+            ""
+        }
+    );
 
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
     let env_after = manager.environment_bytes()?;
@@ -722,6 +829,12 @@ impl StartSession {
             .stderr(Stdio::from(file))
             .spawn()
             .map_err(|e| format!("spawn start: {e}"))?;
+        start_logs().push(StartLog {
+            path: log.clone(),
+            // `start` names its watcher after its own pid, which is the pid
+            // this child got.
+            watcher: units::watcher_unit(child.id() as i32),
+        });
         Ok(Self { child, log })
     }
 
@@ -832,12 +945,21 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     env::prepare_session_dir(&dir).map_err(|e| format!("session dir: {e}"))?;
 
     let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let expected = rustix::fs::fstat(&read_end)
+        .map_err(|e| format!("fstat the readiness pipe: {e}"))?
+        .st_ino;
     let fd = zbus::Fd::from(write_end);
     let fds: Vec<(zbus::Fd<'static>, String)> = vec![(fd, "readiness".to_string())];
+
+    // readlink's answer comes back through a pipe of its own. The journal
+    // holds every invocation of the unit, so a second run could read the first
+    // run's answer (review D2).
+    let (answer_read, answer_write) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+
     let exec = units::exec_start(Path::new("/usr/bin/readlink"), &["/proc/self/fd/3".into()])?;
     let mut props = units::base_service_properties("extra fd probe", exec, &[], None);
-    // A throwaway probe: run once, keep the unit active so the job result can
-    // be checked, and write readlink's answer to a file we can read.
+    // A throwaway probe: run once and stay active, so the job result says
+    // whether the payload ran at all.
     for (name, value) in &mut props {
         if name == "Type" {
             *value = Variant::from("oneshot");
@@ -845,35 +967,73 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     }
     props.push(("RemainAfterExit".into(), Variant::from(true)));
     props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
+    props.push((
+        "StandardOutputFileDescriptor".into(),
+        Variant::from(zbus::Fd::from(answer_write)),
+    ));
 
     let unit = "gimbal-extra-fd-probe.service";
     let result = manager.start_transient(unit, props);
-    // Keep the read end alive while the probe unit runs, so fd 3 is a real
-    // pipe rather than a closed one.
-    let _keep_open = read_end;
+    // Keep the readiness pipe's read end open for as long as the unit runs: a
+    // write end with no reader would give away EPIPE instead of a pipe.
+    let _read_end = read_end;
     match result {
         Ok(()) => {
-            // A user manager refuses StandardOutput=file:, so the answer is
-            // read back from the journal; journald needs a moment to flush.
-            let mut text = String::new();
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(200));
-                text = Command::new("/usr/bin/journalctl")
-                    .args(["--user", "--unit", unit, "--no-pager", "-o", "cat"])
-                    .output()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                    .unwrap_or_default();
-                if text.contains("pipe:") || text.contains("No such") {
-                    break;
-                }
-            }
+            let answer = read_pipe_line(&answer_read, Duration::from_secs(5))?;
             let _ = manager.stop_unit(unit);
-            Ok(format!(
-                "ExtraFileDescriptors accepted; unit output: {}",
-                text.trim()
-            ))
+            Ok(describe_probe(&answer, expected))
         }
-        Err(err) => Ok(format!("ExtraFileDescriptors rejected: {err}")),
+        Err(err) => Ok(format!("the probe unit did not start: {err}")),
+    }
+}
+
+/// Read one line, or whatever arrived before the write ends closed.
+fn read_pipe_line(fd: &OwnedFd, timeout: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut text = String::new();
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline && !text.contains('\n') {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec {
+            tv_sec: remaining.as_secs() as i64,
+            tv_nsec: remaining.subsec_nanos() as i64,
+        };
+        let revents = {
+            let borrowed = fd.as_fd();
+            let mut fds = [PollFd::new(&borrowed, PollFlags::IN | PollFlags::HUP)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) => fds[0].revents(),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(format!("poll on the probe's output: {err}")),
+            }
+        };
+        if !revents.intersects(PollFlags::IN | PollFlags::HUP) {
+            continue;
+        }
+        let read =
+            rustix::io::read(fd, &mut buf).map_err(|e| format!("read the probe's output: {e}"))?;
+        if read == 0 {
+            break; // every write end is closed
+        }
+        text.push_str(&String::from_utf8_lossy(&buf[..read]));
+    }
+    Ok(text)
+}
+
+/// Say whether fd 3 was the pipe we passed, by inode.
+fn describe_probe(answer: &str, expected: u64) -> String {
+    let answer = answer.trim();
+    let reported = answer
+        .strip_prefix("pipe:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|inode| inode.parse::<u64>().ok());
+    match reported {
+        Some(inode) if inode == expected => format!("fd 3 is the passed pipe (inode {expected})"),
+        Some(inode) => {
+            format!("fd 3 is {answer}, not the passed pipe (inode {expected}, reported {inode})")
+        }
+        None if answer.is_empty() => "no answer from fd 3".to_string(),
+        None => format!("fd 3 is {answer}, not the passed pipe (inode {expected})"),
     }
 }
 
@@ -912,6 +1072,24 @@ mod tests {
             "-A=1\n+A=3\n".to_string()
         );
         assert_eq!(line_diff(b"A=1\n", b"A=1\n"), "");
+    }
+
+    #[test]
+    fn probe_matches_the_pipe_it_passed() {
+        assert_eq!(
+            describe_probe("pipe:[4242]\n", 4242),
+            "fd 3 is the passed pipe (inode 4242)"
+        );
+        assert!(describe_probe("pipe:[4243]\n", 4242).contains("not the passed pipe"));
+    }
+
+    #[test]
+    fn probe_reports_what_fd_3_was_otherwise() {
+        assert_eq!(
+            describe_probe("/dev/null\n", 4242),
+            "fd 3 is /dev/null, not the passed pipe (inode 4242)"
+        );
+        assert_eq!(describe_probe("\n", 4242), "no answer from fd 3");
     }
 
     #[test]
