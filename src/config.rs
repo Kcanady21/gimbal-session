@@ -35,6 +35,13 @@ pub const DENYLIST: &[&str] = &[
     "NODE_OPTIONS",
     "BASH_ENV",
     "ENV",
+    // systemd injects these into services that receive file descriptors.
+    // They describe the parent's descriptors, not the session, and must never
+    // be imported or passed to a launched application.
+    "LISTEN_FDS",
+    "LISTEN_PID",
+    "LISTEN_FDNAMES",
+    "LISTEN_PIDFDID",
 ];
 
 pub const SYSTEM_CONFIG: &str = "/usr/share/gimbal-session/config";

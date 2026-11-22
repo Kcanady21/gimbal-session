@@ -1,0 +1,15 @@
+--- a/config.conf
++++ b/config.conf
+@@ -194,11 +194,11 @@
+ bind=Alt,space,spawn,noctalia msg panel-toggle launcher
+ bind=SUPER,space,spawn,noctalia msg panel-toggle launcher
+ # Tap Super alone: keyd (/etc/keyd/default.conf) sends F13 = XF86Tools on tap
+ bind=NONE,XF86Tools,spawn,noctalia msg panel-toggle launcher
+ bind=SUPER,s,spawn,noctalia msg panel-toggle control-center
+ bind=SUPER+ALT,l,spawn,noctalia msg session lock
+-bind=SUPER,t,spawn,ghostty
++bind=SUPER,t,spawn,gimbal-session app -- ghostty
+ 
+ # exit
+ bind=SUPER,m,quit
+ bind=SUPER,q,killclient,

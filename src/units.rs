@@ -34,6 +34,9 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub const MANGO_UNIT: &str = "gimbal-mango.service";
 pub const SESSION_TARGET: &str = "gimbal-session.target";
 pub const PRE_TARGET: &str = "gimbal-session-pre.target";
+pub const APP_SLICE: &str = "app-graphical.slice";
+pub const BACKGROUND_SLICE: &str = "background-graphical.slice";
+pub const AUTOSTART_TARGET: &str = "xdg-desktop-autostart.target";
 
 /// Per-start watcher unit. Naming it after the `start` pid means a leftover
 /// unit from an earlier start cannot block this one.
@@ -121,14 +124,35 @@ impl Manager {
         job: &str,
         wanted: &[&str],
     ) -> Result<(), String> {
+        self.finish_job_with(
+            stream,
+            action,
+            name,
+            job,
+            wanted,
+            Duration::from_secs(20),
+            Duration::from_secs(2),
+        )
+    }
+
+    /// `finish_job` with an explicit job timeout and polling backstop. The
+    /// app-scope stop is bounded so logout never hangs on an application.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_job_with(
+        &self,
+        stream: &mut MessageStream,
+        action: &str,
+        name: &str,
+        job: &str,
+        wanted: &[&str],
+        timeout: Duration,
+        backstop: Duration,
+    ) -> Result<(), String> {
         let started = Instant::now();
-        let (outcome, source) = match wait_job(stream, job, Duration::from_secs(20)) {
+        let (outcome, source) = match wait_job(stream, job, timeout) {
             Ok(result) if result == "done" => {
                 // Backstop: the signal says done, but confirm the unit state.
-                (
-                    self.wait_for(name, wanted, Duration::from_secs(2)),
-                    "signal",
-                )
+                (self.wait_for(name, wanted, backstop), "signal")
             }
             Ok(result) => (
                 Err(format!("{action} {name}: job result {result}")),
@@ -136,7 +160,7 @@ impl Manager {
             ),
             Err(err) => {
                 logging::warn(&format!("{action} {name}: {err}; polling as a backstop"));
-                (self.wait_for(name, wanted, Duration::from_secs(2)), "poll")
+                (self.wait_for(name, wanted, backstop), "poll")
             }
         };
         // One line, no values: the source and duration are what Part C checks
@@ -184,11 +208,46 @@ impl Manager {
         )
     }
 
+    /// Stop a unit with a bounded job wait. Used for the app slices: a slow
+    /// application must never hold logout past the timeout.
+    pub fn stop_unit_bounded(&self, name: &str, timeout: Duration) -> Result<(), String> {
+        let mut stream = self.job_stream()?;
+        let job = match self.call(SYSTEMD_PATH, MANAGER, "StopUnit", &(name, "replace")) {
+            Ok(reply) => Self::reply_job(reply)?,
+            Err(err) if is_no_such_unit(&err) => {
+                logging::info(&format!("StopUnit {name}: not loaded; nothing to stop"));
+                return Ok(());
+            }
+            Err(err) => return Err(format!("StopUnit {name}: {err}")),
+        };
+        self.finish_job_with(
+            &mut stream,
+            "StopUnit",
+            name,
+            job.as_str(),
+            &["inactive", "failed"],
+            timeout,
+            // A short backstop only; the job timeout is the real bound.
+            Duration::from_millis(250),
+        )
+    }
+
     /// Start a transient service and wait until its payload was exec'd.
     pub fn start_transient(
         &self,
         name: &str,
         properties: Vec<(String, Variant<'static>)>,
+    ) -> Result<(), String> {
+        self.start_transient_timeout(name, properties, Duration::from_secs(20))
+    }
+
+    /// Like `start_transient`, with an explicit job wait. `app` uses a short
+    /// one so a launcher cannot be held up by the manager.
+    pub fn start_transient_timeout(
+        &self,
+        name: &str,
+        properties: Vec<(String, Variant<'static>)>,
+        timeout: Duration,
     ) -> Result<(), String> {
         let mut stream = self.job_stream()?;
         let aux: Vec<(String, Vec<(String, Variant<'static>)>)> = Vec::new();
@@ -201,12 +260,14 @@ impl Manager {
             )
             .map_err(|e| format!("StartTransientUnit {name}: {e}"))?;
         let job = Self::reply_job(reply)?;
-        self.finish_job(
+        self.finish_job_with(
             &mut stream,
             "StartTransientUnit",
             name,
             job.as_str(),
             &["active"],
+            timeout,
+            Duration::from_secs(2),
         )
     }
 
@@ -235,6 +296,35 @@ impl Manager {
 
     pub fn unit_is_active(&self, name: &str) -> bool {
         matches!(self.unit_active_state(name).as_deref(), Ok("active"))
+    }
+
+    /// Read one string property from a loaded unit's own interface.
+    pub fn unit_property(
+        &self,
+        name: &str,
+        iface: &str,
+        property_name: &str,
+    ) -> Result<String, String> {
+        let unit = self
+            .unit_object_opt(name)?
+            .ok_or_else(|| format!("{name} is not loaded"))?;
+        self.property(&unit, iface, property_name)
+    }
+
+    pub fn unit_control_group(&self, name: &str) -> Result<String, String> {
+        self.unit_property(name, UNIT_IFACE, "ControlGroup")
+    }
+
+    pub fn unit_managed_oom_preference(&self, name: &str) -> Result<String, String> {
+        self.unit_property(name, SERVICE_IFACE, "ManagedOOMPreference")
+    }
+
+    /// Ask the manager to re-run its generators. The selftest uses this after
+    /// installing autostart stubs.
+    pub fn daemon_reload(&self) -> Result<(), String> {
+        self.call(SYSTEMD_PATH, MANAGER, "Reload", &())
+            .map(|_| ())
+            .map_err(|e| format!("Reload: {e}"))
     }
 
     pub fn wait_inactive(&self, name: &str, timeout: Duration) -> Result<(), String> {

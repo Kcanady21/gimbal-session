@@ -1,6 +1,7 @@
 [Unit]
-# The compositor lives here. S1 ships the slice with no weights; S2 adds
-# CPUWeight/IOWeight and oomd preferences.
+# The compositor lives here. No CPU/IO weight is set at this level: weights
+# only compete with siblings, and this slice's siblings are PipeWire and the
+# other session services. session.slice carries the weight drop-in instead.
 Description=Gimbal session services slice
 Documentation=man:systemd.special(7) man:systemd.slice(5)
 PartOf=graphical-session.target

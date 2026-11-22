@@ -12,3 +12,9 @@ Documentation=man:systemd.special(7)
 BindsTo=graphical-session.target
 Before=graphical-session.target
 PropagatesStopTo=graphical-session.target
+# xdg-desktop-autostart.target has RefuseManualStart=yes, so StartUnit is
+# refused by systemd. A Wants= dependency is the supported route: the autostart
+# target starts in the same transaction as this target, which is only started
+# after Mango's readiness byte and the finalize handshake. A failure there does
+# not fail this target (Wants=, not Requires=).
+Wants=xdg-desktop-autostart.target

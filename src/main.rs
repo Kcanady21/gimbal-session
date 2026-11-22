@@ -1,8 +1,9 @@
 //! gimbal-session: the session manager for Mango.
 //!
 //! S1 implements start, stop, status, the internal finalize/watch/exec-fd3
-//! helpers, and selftest. `app` and `check-update` are S2/S3.
+//! helpers, and selftest. S2 adds `app`; `check-update` is S3.
 
+mod app;
 mod compositor;
 mod config;
 mod env;
@@ -30,7 +31,9 @@ use crate::compositor::mango;
 use crate::config::Config;
 use crate::env::Record;
 use crate::process::{FileIdentity, ProcessId};
-use crate::units::{MANGO_UNIT, PRE_TARGET, SESSION_TARGET};
+use crate::units::{
+    APP_SLICE, AUTOSTART_TARGET, BACKGROUND_SLICE, MANGO_UNIT, PRE_TARGET, SESSION_TARGET,
+};
 
 /// Internal switch used only by `selftest` when it spawns a real `start`.
 /// Honoured only when the canary's `/etc/gimbal-session/selftest-allowed`
@@ -54,7 +57,7 @@ fn main() -> ExitCode {
             _ => usage("watch needs a positive PID"),
         },
         Some("exec-fd3") if args.len() >= 3 => ExitCode::from(mango::exec_fd3(&args[1..])),
-        Some("app") => not_implemented("app", "S2"),
+        Some("app") => app::run(&args[1..]),
         Some("check-update") => not_implemented("check-update", "S3"),
         Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
             print_usage();
@@ -68,6 +71,7 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!(
         "usage: gimbal-session start | stop | status | selftest\n\
+         app [--name <id>] [--background] -- <cmd> [args...]\n\
          internal: finalize | watch <pid> | exec-fd3 <fifo> <program> [args...]"
     );
 }
@@ -253,6 +257,20 @@ fn cmd_start() -> ExitCode {
         finalized.len(),
         SESSION_TARGET
     ));
+    // `xdg-desktop-autostart.target` has RefuseManualStart=yes, so it cannot be
+    // started with StartUnit. `gimbal-session.target` carries
+    // Wants=xdg-desktop-autostart.target; systemd starts it as a dependency of
+    // the target above. Wants= keeps a failure non-fatal: the session is
+    // already ready, so only the state is logged.
+    match manager.unit_active_state(AUTOSTART_TARGET) {
+        Ok(state) if state == "failed" => logging::warn(&format!(
+            "{AUTOSTART_TARGET} failed; the session is ready anyway"
+        )),
+        Ok(state) => logging::info(&format!("{AUTOSTART_TARGET}: {state}")),
+        Err(err) => logging::warn(&format!(
+            "cannot read {AUTOSTART_TARGET} state: {err}; the session is ready anyway"
+        )),
+    }
     if failures > 0 {
         let reason = state.last_failure_reason().unwrap_or("unknown").to_string();
         std::thread::spawn(move || {
@@ -826,8 +844,9 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     // so Mango and the targets are never left up because of one D-Bus error.
     let mut errors = Vec::new();
 
-    // Hook point for S2: stop app scopes first.
-    stop_app_scopes_hook();
+    // Hook point for S2: stop app scopes first. The stop is bounded so a
+    // running application can never hold logout past its slice's timeout.
+    stop_app_scopes_hook(&manager);
 
     // The compositor lives in a slice that is `PartOf=graphical-session.target`,
     // which the target stop below propagates to, so Mango may already be gone
@@ -898,9 +917,18 @@ fn remove_runtime_files(remove_record: bool) {
     let _ = std::fs::remove_file(env::ready_fifo_path());
 }
 
-fn stop_app_scopes_hook() {
-    // S2: stop `app-graphical.slice` scopes here, with a timeout, before the
-    // session targets go down.
+fn stop_app_scopes_hook(manager: &units::Manager) {
+    for slice in [APP_SLICE, BACKGROUND_SLICE] {
+        logging::info(&format!("app scopes: stopping {slice}"));
+        let started = Instant::now();
+        if let Err(err) = manager.stop_unit_bounded(slice, Duration::from_secs(15)) {
+            logging::warn(&format!("app scopes: {slice}: {err}; continuing"));
+        }
+        logging::info(&format!(
+            "app scopes: {slice}: stop took {} ms",
+            started.elapsed().as_millis()
+        ));
+    }
 }
 
 fn restore_environment(manager: &units::Manager) -> Result<(), String> {

@@ -361,7 +361,7 @@ cleanup_command() {
 
 read_inputs() {
     KYLE_HOME="$(kyle_home)"
-    local src_bin src_units size name names
+    local src_bin src_units size name names dropin dropin_names
     src_bin="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/target/release/gimbal-session"
     src_units="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/units"
 
@@ -405,10 +405,42 @@ read_inputs() {
         chmod 0600 "$INPUT_UNITS/$name"
     done <<< "$names"
 
-    for name in gimbal-session-pre.target gimbal-session.target session-graphical.slice; do
+    # Slice drop-ins (S2): one level below units/, e.g.
+    # session.slice.d/50-gimbal-session.conf. They are read as kyle and
+    # validated with the same strictness as unit names.
+    if ! dropin_names="$(setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        find "$src_units" -mindepth 2 -maxdepth 2 -type f -name '*.conf' -printf '%P\n')"; then
+        die "cannot list drop-ins in $src_units as $KYLE_USER"
+    fi
+    while IFS= read -r dropin; do
+        [ -n "$dropin" ] || continue
+        if [[ ! "$dropin" =~ ^[a-z0-9@._-]+\.slice\.d/[a-z0-9._-]+\.conf$ ]]; then
+            die "unsafe drop-in name: $dropin"
+        fi
+        mkdir -p -- "$INPUT_UNITS/${dropin%/*}"
+        chmod 0700 "$INPUT_UNITS/${dropin%/*}"
+        if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            head -c "$((MAX_UNIT_SIZE + 1))" -- "$src_units/$dropin" \
+            > "$INPUT_UNITS/$dropin"; then
+            die "cannot read drop-in $dropin as $KYLE_USER"
+        fi
+        size="$(stat -c %s "$INPUT_UNITS/$dropin")"
+        if [ "$size" -le 0 ] || [ "$size" -gt "$MAX_UNIT_SIZE" ]; then
+            die "bad size for drop-in $dropin: $size"
+        fi
+        chmod 0600 "$INPUT_UNITS/$dropin"
+    done <<< "$dropin_names"
+
+    for name in \
+        gimbal-session-pre.target \
+        gimbal-session.target \
+        session-graphical.slice \
+        app-graphical.slice \
+        background-graphical.slice \
+        session.slice.d/50-gimbal-session.conf; do
         [ -f "$INPUT_UNITS/$name" ] || die "missing required unit: $name"
     done
-    log "inputs: copied the binary and $(printf '%s\n' "$names" | wc -l) unit(s) as $KYLE_USER"
+    log "inputs: copied the binary, $(printf '%s\n' "$names" | wc -l) unit(s) and $(printf '%s\n' "$dropin_names" | grep -c . || true) drop-in(s) as $KYLE_USER"
 }
 
 take_lock() {
@@ -618,7 +650,7 @@ prepare_snapshot() {
     # Install only from the root-private copies read as kyle.
     install -m 0755 -o root -g root "$INPUT_BIN" "$root/usr/bin/gimbal-session"
 
-    local unit dest
+    local unit dest dropin dropin_dir
     dest="$root/usr/lib/systemd/user"
     mkdir -p "$dest"
     for unit in "$INPUT_UNITS"/*.target "$INPUT_UNITS"/*.slice; do
@@ -626,6 +658,13 @@ prepare_snapshot() {
         install -m 0644 -o root -g root "$unit" "$dest/"
         log "installed user unit $(basename "$unit")"
     done
+    while IFS= read -r dropin; do
+        [ -n "$dropin" ] || continue
+        dropin_dir="${dropin%/*}"
+        install -d -m 0755 -o root -g root "$dest/$dropin_dir"
+        install -m 0644 -o root -g root "$INPUT_UNITS/$dropin" "$dest/$dropin"
+        log "installed user unit drop-in $dropin"
+    done < <(find "$INPUT_UNITS" -mindepth 2 -maxdepth 2 -type f -name '*.conf' -printf '%P\n' | sort)
 
     # The script runs with umask 0077, so `mkdir -p` leaves a root-only 0700
     # directory. gs cannot traverse that, and `Path::is_file()` then reports
@@ -670,7 +709,47 @@ printf 'fallback MANGO_NO_SESSION=%s\n' "${MANGO_NO_SESSION-}" >> "${XDG_RUNTIME
 exit 0
 FIXTURE
 
-    chmod 0755 "$fixtures/never-ready" "$fixtures/exit-now" "$fixtures/fallback-recorder"
+    cat > "$fixtures/app-recorder" <<'FIXTURE'
+#!/bin/sh
+# Selftest fixture: record argv exactly, then stay alive in the app scope.
+: "${GIMBAL_APP_RECORDER_LOG:?}"
+for arg in "$@"; do
+    printf '%s\n' "$arg"
+done > "$GIMBAL_APP_RECORDER_LOG"
+exec sleep 300
+FIXTURE
+
+    cat > "$fixtures/autostart-recorder" <<'FIXTURE'
+#!/bin/sh
+# Selftest fixture: record that autostart ran, and whether the session target
+# was already active. Then stay alive so teardown has something to stop.
+uid=$(id -u)
+log="/tmp/gimbal-s2-autostart-$uid.log"
+pid="/tmp/gimbal-s2-autostart-$uid.pid"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+state=$(/usr/bin/systemctl --user is-active gimbal-session.target 2>/dev/null || true)
+printf '%s %s\n' "$$" "$state" >> "$log"
+printf '%s\n' "$$" > "$pid"
+exec sleep 300
+FIXTURE
+
+    cat > "$fixtures/autostart-recorder-gnome" <<'FIXTURE'
+#!/bin/sh
+# Selftest fixture for an OnlyShowIn=GNOME entry. It must never run under
+# XDG_CURRENT_DESKTOP=mango.
+uid=$(id -u)
+printf '%s\n' "$$" >> "/tmp/gimbal-s2-autostart-gnome-$uid.log"
+printf '%s\n' "$$" > "/tmp/gimbal-s2-autostart-gnome-$uid.pid"
+exec sleep 300
+FIXTURE
+
+    chmod 0755 \
+        "$fixtures/never-ready" \
+        "$fixtures/exit-now" \
+        "$fixtures/fallback-recorder" \
+        "$fixtures/app-recorder" \
+        "$fixtures/autostart-recorder" \
+        "$fixtures/autostart-recorder-gnome"
 
     cat > "$root/usr/lib/systemd/user/gimbal-selftest-stub.service" <<'STUB'
 [Unit]

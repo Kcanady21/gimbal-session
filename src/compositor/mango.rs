@@ -92,12 +92,20 @@ pub fn unit_properties(
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let args = argv(fifo, compositor);
     let exec = units::exec_start(&exe, &args)?;
-    Ok(units::base_service_properties(
+    let mut props = units::base_service_properties(
         "Mango (gimbal-session)",
         exec,
         &unit_environment(),
         Some("session-graphical.slice"),
-    ))
+    );
+    // oomd prefers to kill other cgroups before the compositor. The check only
+    // applies when the cgroup owner matches the monitored ancestor's owner,
+    // which Mango (a user unit) satisfies.
+    props.push((
+        "ManagedOOMPreference".into(),
+        Variant::from("avoid".to_string()),
+    ));
+    Ok(props)
 }
 
 /// The internal `exec-fd3` shim. Opens the readiness FIFO for writing (which

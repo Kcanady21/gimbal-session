@@ -1,0 +1,13 @@
+# Proposal for ~/.config/noctalia/config.toml (Noctalia 5.5.0).
+#
+# The launcher/dock/taskbar wrapper is `launch_apps_custom_command`: Noctalia
+# replaces the literal `$CMD` with the app's Exec line and splits the result
+# with its own tokenizer (no shell). This is the v5 replacement for the old
+# launcher launch-prefix setting.
+#
+# `launch_apps_as_systemd_services` wins over the custom command when both are
+# set, so keep it false. It would create app-<desktop-id>@<uuid>.service units
+# in app.slice, not gimbal-session's app-gimbal-* scopes in app-graphical.slice.
+[shell]
+launch_apps_as_systemd_services = false
+launch_apps_custom_command = "gimbal-session app -- $CMD"

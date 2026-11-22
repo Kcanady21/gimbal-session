@@ -21,7 +21,10 @@ use crate::env::{self, write_atomic};
 use crate::fallback;
 use crate::logind;
 use crate::process::ProcessId;
-use crate::units::{self, MANGO_UNIT, Manager, SESSION_TARGET, watcher_unit};
+use crate::units::{
+    self, APP_SLICE, AUTOSTART_TARGET, BACKGROUND_SLICE, MANGO_UNIT, Manager, SESSION_TARGET,
+    watcher_unit,
+};
 use crate::{Origin, SELFTEST_ALLOWED, SELFTEST_ENV, config};
 
 const STUB_UNIT: &str = "gimbal-selftest-stub.service";
@@ -29,6 +32,9 @@ const FIXTURE_DIR: &str = "/usr/lib/gimbal-session/selftest";
 const NEVER_READY: &str = "/usr/lib/gimbal-session/selftest/never-ready";
 const EXIT_NOW: &str = "/usr/lib/gimbal-session/selftest/exit-now";
 const FALLBACK_RECORDER: &str = "/usr/lib/gimbal-session/selftest/fallback-recorder";
+const APP_RECORDER: &str = "/usr/lib/gimbal-session/selftest/app-recorder";
+const AUTOSTART_RECORDER: &str = "/usr/lib/gimbal-session/selftest/autostart-recorder";
+const AUTOSTART_GNOME_RECORDER: &str = "/usr/lib/gimbal-session/selftest/autostart-recorder-gnome";
 
 /// One `start` child this selftest spawned, with the watcher unit that tears
 /// it down when it is signalled.
@@ -60,7 +66,7 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("gimbal-session selftest: contract tests 1-5 and 7-9");
+    println!("gimbal-session selftest: contract tests 1-9");
     let headless = match ensure_headless() {
         Ok(previous) => previous,
         Err(err) => {
@@ -68,14 +74,25 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Keep the host's autostart entries out of every test. They are reviewed
+    // in notes/S2.md; running them in the throwaway container would only add
+    // unrelated processes and teardown delays. Test 6e adds its own stubs.
+    if let Err(err) = hide_host_autostart() {
+        eprintln!("gimbal-session: selftest: cannot hide host autostart entries: {err}");
+    }
 
     type TestFn = fn() -> Result<(), String>;
-    let tests: [(&str, TestFn); 8] = [
+    let tests: [(&str, TestFn); 13] = [
         ("1 logind sessions", test_logind),
         ("2 readiness and finalize", test_readiness),
         ("3 Mango leaves session alone", test_mango_isolated),
         ("4 environment restore", test_environment_restore),
         ("5 target graph", test_target_graph),
+        ("6a app scopes", test_app_scopes),
+        ("6b oomd preference", test_oom_preference),
+        ("6c CPU weights", test_cpu_weights),
+        ("6d app teardown order", test_app_teardown_order),
+        ("6e autostart", test_autostart),
         ("7 SIGKILL start", test_kill_start),
         ("8 SIGKILL Mango", test_kill_mango),
         ("9 fallback", test_fallback),
@@ -97,6 +114,7 @@ pub fn run() -> ExitCode {
 
     restore_headless(headless);
     probe_extra_fds();
+    probe_listen_env();
     if failed > 0 {
         println!("selftest: {failed} test(s) failed");
         ExitCode::FAILURE
@@ -662,6 +680,532 @@ fn test_fallback() -> Result<(), String> {
     result
 }
 
+// ---------------------------------------------------------------------------
+// 6a-6e: app scopes, oomd preference, CPU weights, teardown order, autostart
+
+/// Kills a selftest child even when a test returns early with `?`.
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map(Child::id).unwrap_or(0)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn app_scope_logs(name: &str) -> (PathBuf, PathBuf) {
+    let pid = std::process::id();
+    (
+        PathBuf::from(format!("/tmp/gimbal-s2-app-{name}-{pid}.log")),
+        PathBuf::from(format!("/tmp/gimbal-s2-app-{name}-{pid}.err")),
+    )
+}
+
+/// Start `app --name <name> [--background] -- <recorder> 'a b;c'`, wait for
+/// the recorder's argv line, and return the scope name and the child.
+fn start_app_scope(name: &str, background: bool) -> Result<(String, ChildGuard), String> {
+    let (log, err) = app_scope_logs(name);
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(&err);
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut args = vec!["app".to_string()];
+    if background {
+        args.push("--background".into());
+    }
+    args.extend([
+        "--name".into(),
+        name.into(),
+        "--".into(),
+        APP_RECORDER.into(),
+        "a b;c".into(),
+    ]);
+    let err_file = File::create(&err).map_err(|e| format!("app stderr: {e}"))?;
+    let child = Command::new(&exe)
+        .args(&args)
+        .env("GIMBAL_APP_RECORDER_LOG", &log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .map_err(|e| format!("spawn app: {e}"))?;
+    let guard = ChildGuard::new(child);
+    let pid = guard.pid();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|line| line == "a b;c") {
+            break;
+        }
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return Err(format!(
+                "app exited before the recorder ran; stderr:\n{}",
+                std::fs::read_to_string(&err).unwrap_or_default()
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the recorder did not see 'a b;c' within 10 s; stderr:\n{}",
+                std::fs::read_to_string(&err).unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let cgroup = read_cgroup(pid)?;
+    let scope = cgroup
+        .rsplit('/')
+        .next()
+        .filter(|name| name.starts_with("app-gimbal-") && name.ends_with(".scope"))
+        .ok_or_else(|| format!("unexpected cgroup for pid {pid}: {cgroup}"))?
+        .to_string();
+    let expected = if background {
+        BACKGROUND_SLICE
+    } else {
+        APP_SLICE
+    };
+    if !cgroup.contains(&format!("/{expected}/")) {
+        return Err(format!("{scope} is not in {expected}: {cgroup}"));
+    }
+    Ok((scope, guard))
+}
+
+fn read_cgroup(pid: u32) -> Result<String, String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map_err(|e| format!("read /proc/{pid}/cgroup: {e}"))?;
+    let path = text
+        .lines()
+        .find_map(|line| line.split_once("::").map(|(_, path)| path.trim()))
+        .ok_or_else(|| format!("no cgroup v2 line in /proc/{pid}/cgroup"))?;
+    Ok(path.to_string())
+}
+
+fn unit_cgroup_path(manager: &Manager, unit: &str) -> Result<PathBuf, String> {
+    let cgroup = manager.unit_control_group(unit)?;
+    Ok(Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/')))
+}
+
+/// `true` only for a set `user.oomd_avoid`. The user manager writes `1`.
+fn read_oomd_avoid(path: &Path) -> Result<bool, String> {
+    let mut buffer = [0u8; 64];
+    match rustix::fs::getxattr(path, "user.oomd_avoid", &mut buffer[..]) {
+        Ok(len) => {
+            let value = String::from_utf8_lossy(&buffer[..len]);
+            Ok(value != "0" && !value.is_empty())
+        }
+        Err(rustix::io::Errno::NODATA) => Ok(false),
+        Err(err) => Err(format!(
+            "getxattr user.oomd_avoid on {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn read_u64(path: &Path) -> Result<u64, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    text.trim()
+        .parse()
+        .map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn user_manager_prefix(cgroup: &str) -> Option<String> {
+    let marker = cgroup.find("/user@")?;
+    let after = &cgroup[marker + 1..];
+    let end = after
+        .find('/')
+        .map(|index| marker + 1 + index)
+        .unwrap_or(cgroup.len());
+    Some(cgroup[..end].to_string())
+}
+
+/// 6a: `app` puts a sleeper in the right slice and passes argv untouched.
+fn test_app_scopes() -> Result<(), String> {
+    cleanup();
+    for (name, background, slice) in [
+        ("sleeper", false, APP_SLICE),
+        ("sleeper-bg", true, BACKGROUND_SLICE),
+    ] {
+        let started = Instant::now();
+        let (scope, guard) = start_app_scope(name, background)?;
+        println!(
+            "  {scope} is in /{slice} after {} ms",
+            started.elapsed().as_millis()
+        );
+        drop(guard);
+        let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+        manager.wait_inactive(&scope, Duration::from_secs(5))?;
+    }
+    Ok(())
+}
+
+/// 6b: Mango asks oomd to avoid it; app scopes do not inherit that.
+fn test_oom_preference() -> Result<(), String> {
+    cleanup();
+
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let (app_scope, guard) = start_app_scope("oom-app", false)?;
+    let app_cgroup = unit_cgroup_path(&manager, &app_scope)?;
+    if read_oomd_avoid(&app_cgroup)? {
+        return Err(format!("{app_scope} carries user.oomd_avoid"));
+    }
+    if let Some(slice) = app_cgroup.parent()
+        && let Ok(entries) = std::fs::read_dir(slice)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("app-gimbal-") && read_oomd_avoid(&entry.path())? {
+                return Err(format!("{name} carries user.oomd_avoid"));
+            }
+        }
+    }
+    drop(guard);
+    manager.wait_inactive(&app_scope, Duration::from_secs(5))?;
+
+    let mango = crate::SelftestMango::start(&cfg())?;
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let preference = manager.unit_managed_oom_preference(MANGO_UNIT)?;
+    if preference != "avoid" {
+        return Err(format!(
+            "{MANGO_UNIT} has ManagedOOMPreference={preference}, expected avoid"
+        ));
+    }
+    let cgroup = unit_cgroup_path(&manager, MANGO_UNIT)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if read_oomd_avoid(&cgroup)? {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{} has ManagedOOMPreference=avoid but no user.oomd_avoid",
+                cgroup.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "  {MANGO_UNIT}: ManagedOOMPreference=avoid, user.oomd_avoid set on {}",
+        cgroup.display()
+    );
+    let waited = mango.stop()?;
+    println!(
+        "  Mango went inactive {} ms after SIGTERM",
+        waited.as_millis()
+    );
+    Ok(())
+}
+
+/// 6c: the static drop-in weights session.slice above app.slice, read from
+/// the kernel, not from systemd.
+fn test_cpu_weights() -> Result<(), String> {
+    cleanup();
+    let mango = crate::SelftestMango::start(&cfg())?;
+    // app.slice is created on demand; keep one app scope alive while reading.
+    let (scope, guard) = start_app_scope("weights", false)?;
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let cgroup = manager.unit_control_group(MANGO_UNIT)?;
+    let prefix = user_manager_prefix(&cgroup)
+        .ok_or_else(|| format!("cannot find the user manager in {cgroup}"))?;
+    let root = Path::new("/sys/fs/cgroup").join(prefix.trim_start_matches('/'));
+    let session = read_u64(&root.join("session.slice/cpu.weight"))?;
+    let app = read_u64(&root.join("app.slice/cpu.weight"))?;
+    println!("  session.slice cpu.weight={session}, app.slice cpu.weight={app}");
+    drop(guard);
+    let _ = manager.wait_inactive(&scope, Duration::from_secs(5));
+    let waited = mango.stop()?;
+    println!(
+        "  Mango went inactive {} ms after SIGTERM",
+        waited.as_millis()
+    );
+    if session != 200 {
+        return Err(format!(
+            "session.slice cpu.weight is {session}, expected 200 (is the 50-gimbal-session drop-in installed?)"
+        ));
+    }
+    if app != 100 {
+        return Err(format!("app.slice cpu.weight is {app}, expected 100"));
+    }
+    Ok(())
+}
+
+/// 6d: a live app scope is stopped by the hook before gimbal-session.target.
+fn test_app_teardown_order() -> Result<(), String> {
+    cleanup();
+    let mut session = StartSession::spawn("s6d")?;
+    session.wait_ready(Duration::from_secs(40))?;
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let (scope, guard) = start_app_scope("teardown", false)?;
+    let cgroup = unit_cgroup_path(&manager, &scope)?;
+    println!("  live app scope {scope} at {}", cgroup.display());
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let started = Instant::now();
+    let status = Command::new(&exe)
+        .arg("stop")
+        .status()
+        .map_err(|e| format!("stop: {e}"))?;
+    if !status.success() {
+        return Err(format!("stop exited with {status}"));
+    }
+    session.wait_exit(Duration::from_secs(30))?;
+    wait_clean(Duration::from_secs(20))?;
+    let elapsed = started.elapsed();
+
+    let watcher = session.watcher();
+    let journal = unit_journal(&watcher);
+    let app_at = journal
+        .find("app scopes: stopping app-graphical.slice")
+        .ok_or_else(|| format!("watcher journal has no app-slice stop:\n{journal}"))?;
+    let target_at = journal
+        .find("StopUnit gimbal-session.target")
+        .ok_or_else(|| format!("watcher journal has no target stop:\n{journal}"))?;
+    if app_at >= target_at {
+        return Err(format!(
+            "the app slice did not stop before {SESSION_TARGET}:\n{journal}"
+        ));
+    }
+
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    if manager.unit_is_active(&scope) {
+        return Err(format!("{scope} is still active after teardown"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cgroup.exists() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the cgroup {} still exists after teardown",
+                cgroup.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(guard);
+    println!(
+        "  app scope stopped before {SESSION_TARGET}; teardown took {} ms",
+        elapsed.as_millis()
+    );
+    if elapsed > Duration::from_secs(20) {
+        return Err(format!(
+            "teardown took {} ms, over the 20 s bound",
+            elapsed.as_millis()
+        ));
+    }
+    Ok(())
+}
+
+/// Stubs in the user's own autostart directory, removed on every exit path.
+struct AutostartStubs {
+    files: Vec<PathBuf>,
+    logs: Vec<PathBuf>,
+    pids: Vec<PathBuf>,
+}
+
+impl Drop for AutostartStubs {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Ok(manager) = Manager::connect() {
+            let _ = manager.daemon_reload();
+        }
+        for path in self.logs.iter().chain(self.pids.iter()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn home_dir(uid: u32) -> Result<PathBuf, String> {
+    let passwd =
+        std::fs::read_to_string("/etc/passwd").map_err(|e| format!("read /etc/passwd: {e}"))?;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[2].parse::<u32>().ok() == Some(uid) {
+            return Ok(PathBuf::from(fields[5]));
+        }
+    }
+    Err(format!("no /etc/passwd entry for uid {uid}"))
+}
+
+/// Hide every system autostart entry for the tests by writing a same-named
+/// user override with `Hidden=true`. Only the throwaway container's `gs` home
+/// is written; the host entries are untouched and reviewed in notes/S2.md.
+fn hide_host_autostart() -> Result<(), String> {
+    let uid = rustix::process::geteuid().as_raw();
+    let home = home_dir(uid)?;
+    let dir = home.join(".config/autostart");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let entries = match std::fs::read_dir("/etc/xdg/autostart") {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("read /etc/xdg/autostart: {err}")),
+    };
+    let mut hidden = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".desktop") {
+            continue;
+        }
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        std::fs::write(&path, "[Desktop Entry]\nHidden=true\n")
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        hidden += 1;
+    }
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    manager.daemon_reload()?;
+    println!(
+        "  hid {hidden} host autostart entr{} for the tests",
+        if hidden == 1 { "y" } else { "ies" }
+    );
+    Ok(())
+}
+
+fn write_desktop_stub(
+    path: &Path,
+    name: &str,
+    exec: &str,
+    only_show_in: Option<&str>,
+) -> Result<(), String> {
+    let mut text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
+    if let Some(value) = only_show_in {
+        text.push_str(&format!("OnlyShowIn={value}\n"));
+    }
+    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// 6e: the autostart target starts after readiness, the GNOME-only stub
+/// skips, and teardown stops the recorder.
+fn test_autostart() -> Result<(), String> {
+    cleanup();
+    let uid = rustix::process::geteuid().as_raw();
+    let home = home_dir(uid)?;
+    let autostart = home.join(".config/autostart");
+    std::fs::create_dir_all(&autostart)
+        .map_err(|e| format!("create {}: {e}", autostart.display()))?;
+
+    let run_log = PathBuf::from(format!("/tmp/gimbal-s2-autostart-{uid}.log"));
+    let gnome_log = PathBuf::from(format!("/tmp/gimbal-s2-autostart-gnome-{uid}.log"));
+    let run_pid = PathBuf::from(format!("/tmp/gimbal-s2-autostart-{uid}.pid"));
+    let gnome_pid = PathBuf::from(format!("/tmp/gimbal-s2-autostart-gnome-{uid}.pid"));
+    for path in [&run_log, &gnome_log, &run_pid, &gnome_pid] {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let run_stub = autostart.join("gimbal-selftest-autostart.desktop");
+    let gnome_stub = autostart.join("gimbal-selftest-autostart-gnome.desktop");
+    let stubs = AutostartStubs {
+        files: vec![run_stub.clone(), gnome_stub.clone()],
+        logs: vec![run_log.clone(), gnome_log.clone()],
+        pids: vec![run_pid.clone(), gnome_pid.clone()],
+    };
+    write_desktop_stub(
+        &run_stub,
+        "Gimbal selftest autostart",
+        AUTOSTART_RECORDER,
+        None,
+    )?;
+    write_desktop_stub(
+        &gnome_stub,
+        "Gimbal selftest GNOME autostart",
+        AUTOSTART_GNOME_RECORDER,
+        Some("GNOME;"),
+    )?;
+
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    manager.daemon_reload()?;
+    manager.stop_unit_bounded(AUTOSTART_TARGET, Duration::from_secs(5))?;
+
+    let mut session = StartSession::spawn("s6e")?;
+    session.wait_ready(Duration::from_secs(40))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let line = loop {
+        if let Ok(text) = std::fs::read_to_string(&run_log)
+            && !text.trim().is_empty()
+        {
+            break text.lines().next().unwrap_or("").to_string();
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the autostart stub did not run within 10 s; start log:\n{}",
+                std::fs::read_to_string(&session.log).unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if recorder_lines(&run_log) != 1 {
+        return Err(format!(
+            "the autostart stub ran {} times, expected once",
+            recorder_lines(&run_log)
+        ));
+    }
+    let state = line.split_whitespace().nth(1).unwrap_or("");
+    if state != "active" {
+        return Err(format!(
+            "the stub ran while {SESSION_TARGET} was '{state}', not active"
+        ));
+    }
+    if recorder_lines(&gnome_log) != 0 {
+        return Err("the OnlyShowIn=GNOME stub ran under XDG_CURRENT_DESKTOP=mango".into());
+    }
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    if !manager.unit_is_active(SESSION_TARGET) {
+        return Err(format!("{SESSION_TARGET} is not active while the stub ran"));
+    }
+    let recorder = std::fs::read_to_string(&run_pid)
+        .map_err(|e| format!("read {}: {e}", run_pid.display()))?
+        .trim()
+        .to_string();
+    println!("  autostart stub ran once while {SESSION_TARGET} was active (pid {recorder})");
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let status = Command::new(&exe)
+        .arg("stop")
+        .status()
+        .map_err(|e| format!("stop: {e}"))?;
+    if !status.success() {
+        return Err(format!("stop exited with {status}"));
+    }
+    session.wait_exit(Duration::from_secs(30))?;
+    wait_clean(Duration::from_secs(20))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{recorder}")).exists() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the autostart recorder pid {recorder} survived teardown"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stubs);
+    println!("  the autostart recorder stopped at teardown");
+    Ok(())
+}
+
 fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<(), String> {
     // Two failed managed starts.
     write_config(cfg_path, NEVER_READY, FALLBACK_RECORDER, 3)?;
@@ -877,6 +1421,12 @@ impl StartSession {
     fn kill(&mut self) -> Result<(), String> {
         self.child.kill().map_err(|e| format!("kill start: {e}"))
     }
+
+    /// The watcher unit `start` created for this child. Its journal holds the
+    /// teardown a real logout runs.
+    fn watcher(&self) -> String {
+        units::watcher_unit(self.child.id() as i32)
+    }
 }
 
 impl Drop for StartSession {
@@ -1037,6 +1587,81 @@ fn describe_probe(answer: &str, expected: u64) -> String {
     }
 }
 
+/// Probe for the `LISTEN_*` variables `ExtraFileDescriptors` may inject.
+///
+/// S1 measured that the pipe lands at fd 3 but did not check what else systemd
+/// puts in the service environment. `printenv` prints the names that are set;
+/// only the three (plus `LISTEN_PIDFDID`) are asked for, so no other value can
+/// appear.
+fn probe_listen_env() {
+    match probe_listen_env_inner() {
+        Ok(report) => println!("listen-env probe: {report}"),
+        Err(err) => println!("listen-env probe: inconclusive: {err}"),
+    }
+}
+
+fn probe_listen_env_inner() -> Result<String, String> {
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let dir = env::session_dir();
+    env::prepare_session_dir(&dir).map_err(|e| format!("session dir: {e}"))?;
+
+    let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (answer_read, answer_write) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let fds: Vec<(zbus::Fd<'static>, String)> =
+        vec![(zbus::Fd::from(write_end), "readiness".to_string())];
+
+    let exec = units::exec_start(
+        Path::new("/usr/bin/printenv"),
+        &[
+            "LISTEN_FDS".into(),
+            "LISTEN_PID".into(),
+            "LISTEN_FDNAMES".into(),
+            "LISTEN_PIDFDID".into(),
+        ],
+    )?;
+    let mut props = units::base_service_properties("listen env probe", exec, &[], None);
+    for (name, value) in &mut props {
+        if name == "Type" {
+            *value = Variant::from("oneshot");
+        }
+    }
+    props.push(("RemainAfterExit".into(), Variant::from(true)));
+    props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
+    props.push((
+        "StandardOutputFileDescriptor".into(),
+        Variant::from(zbus::Fd::from(answer_write)),
+    ));
+
+    let unit = "gimbal-listen-env-probe.service";
+    let result = manager.start_transient(unit, props);
+    // Keep the readiness pipe's read end open for the probe's lifetime.
+    let _read_end = read_end;
+    let answer = read_pipe_line(&answer_read, Duration::from_secs(5))?;
+    let _ = manager.stop_unit(unit);
+    if let Err(err) = result {
+        // printenv exits 1 when any requested name is unset; its output is
+        // still the answer we want.
+        println!("  (the listen-env probe unit reported: {err})");
+    }
+    Ok(describe_listen_env(&answer))
+}
+
+fn describe_listen_env(answer: &str) -> String {
+    let mut names = Vec::new();
+    for line in answer.lines() {
+        if let Some((name, value)) = line.split_once('=')
+            && !name.is_empty()
+        {
+            names.push(format!("{name}={value}"));
+        }
+    }
+    if names.is_empty() {
+        "none of LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES/LISTEN_PIDFDID is set".to_string()
+    } else {
+        format!("set: {}", names.join(" "))
+    }
+}
+
 /// One `-`/`+` line per environment entry that differs, for a readable failure.
 fn line_diff(before: &[u8], after: &[u8]) -> String {
     let before = String::from_utf8_lossy(before);
@@ -1090,6 +1715,18 @@ mod tests {
             "fd 3 is /dev/null, not the passed pipe (inode 4242)"
         );
         assert_eq!(describe_probe("\n", 4242), "no answer from fd 3");
+    }
+
+    #[test]
+    fn listen_probe_reports_only_names_and_numbers() {
+        assert_eq!(
+            describe_listen_env("LISTEN_FDS=1\nLISTEN_PID=4242\nLISTEN_FDNAMES=readiness\n"),
+            "set: LISTEN_FDS=1 LISTEN_PID=4242 LISTEN_FDNAMES=readiness"
+        );
+        assert_eq!(
+            describe_listen_env(""),
+            "none of LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES/LISTEN_PIDFDID is set"
+        );
     }
 
     #[test]

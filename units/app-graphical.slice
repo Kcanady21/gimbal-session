@@ -1,0 +1,7 @@
+[Unit]
+# Graphical applications launched through `gimbal-session app` live here.
+# CPUWeight is inherited from app.slice (stock value 100); setting a weight at
+# this level would only compete with the other app.slice children.
+Description=Gimbal graphical applications slice
+Documentation=man:systemd.special(7) man:systemd.slice(5)
+PartOf=graphical-session.target

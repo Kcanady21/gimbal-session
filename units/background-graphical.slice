@@ -1,0 +1,6 @@
+[Unit]
+# Background graphical applications launched with `gimbal-session app
+# --background`. CPUWeight is inherited from background.slice (stock 30).
+Description=Gimbal background graphical applications slice
+Documentation=man:systemd.special(7) man:systemd.slice(5)
+PartOf=graphical-session.target
