@@ -908,6 +908,8 @@ fn remove_runtime_files(remove_record: bool) {
     }
     let _ = std::fs::remove_file(env::start_pid_path());
     let _ = std::fs::remove_file(env::socket_path());
+    // An S1 session left this FIFO behind; the readiness path is a pipe now.
+    let _ = std::fs::remove_file(env::session_dir().join("ready.fifo"));
 }
 
 fn stop_app_scopes_hook(manager: &units::Manager) {

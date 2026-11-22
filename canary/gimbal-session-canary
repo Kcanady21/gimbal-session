@@ -727,7 +727,12 @@ uid=$(id -u)
 log="/tmp/gimbal-s2-autostart-$uid.log"
 pid="/tmp/gimbal-s2-autostart-$uid.pid"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
-state=$(/usr/bin/systemctl --user is-active gimbal-session.target 2>/dev/null || true)
+state=""
+for _ in $(seq 1 200); do
+    state=$(/usr/bin/systemctl --user is-active gimbal-session.target 2>/dev/null || true)
+    [ "$state" = active ] && break
+    sleep 0.05
+done
 printf '%s %s\n' "$$" "$state" >> "$log"
 printf '%s\n' "$$" > "$pid"
 exec sleep 300
