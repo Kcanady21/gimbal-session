@@ -114,7 +114,17 @@ pub fn run() -> ExitCode {
 
     restore_headless(headless);
     probe_extra_fds();
-    probe_listen_env();
+    // A probe that cannot see a positive proves nothing: first run without
+    // the unset list and require all four names, then run with exactly the
+    // list Mango's unit uses and require none.
+    if let Err(err) = probe_listen_env(&[]) {
+        println!("FAIL listen-env probe (no UnsetEnvironment): {err}");
+        failed += 1;
+    }
+    if let Err(err) = probe_listen_env(units::LISTEN_VARS) {
+        println!("FAIL listen-env probe (with Mango's UnsetEnvironment): {err}");
+        failed += 1;
+    }
     if failed > 0 {
         println!("selftest: {failed} test(s) failed");
         ExitCode::FAILURE
@@ -394,6 +404,25 @@ fn test_readiness() -> Result<(), String> {
     if !manager.unit_is_active(MANGO_UNIT) {
         return Err("Mango is not active after readiness".into());
     }
+
+    // ExtraFileDescriptors makes systemd set the LISTEN_* names. The Mango
+    // unit must not keep them, and no child may inherit them.
+    let main_pid = manager
+        .unit_main_pid(MANGO_UNIT)?
+        .ok_or("Mango has no main PID")?;
+    let environ = std::fs::read(format!("/proc/{main_pid}/environ"))
+        .map_err(|e| format!("read Mango's environ: {e}"))?;
+    for name in units::LISTEN_VARS {
+        if environ_has_name(&environ, name) {
+            return Err(format!(
+                "Mango's environment still has {name} (pid {main_pid})"
+            ));
+        }
+    }
+    println!(
+        "  Mango's environ has none of {}",
+        units::LISTEN_VARS.join(" ")
+    );
 
     // The socket is gone, so a second finalize cannot connect.
     let second = Command::new(&exe)
@@ -793,6 +822,16 @@ fn read_cgroup(pid: u32) -> Result<String, String> {
     Ok(path.to_string())
 }
 
+/// `true` when a `/proc/<pid>/environ` blob (NUL-separated `NAME=value`
+/// entries) contains `NAME=`. Values are never compared or printed.
+fn environ_has_name(environ: &[u8], name: &str) -> bool {
+    environ.split(|byte| *byte == 0).any(|entry| {
+        entry
+            .strip_prefix(name.as_bytes())
+            .is_some_and(|rest| rest.starts_with(b"="))
+    })
+}
+
 fn unit_cgroup_path(manager: &Manager, unit: &str) -> Result<PathBuf, String> {
     let cgroup = manager.unit_control_group(unit)?;
     Ok(Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/')))
@@ -971,8 +1010,8 @@ fn test_app_teardown_order() -> Result<(), String> {
     let watcher = session.watcher();
     let journal = unit_journal(&watcher);
     let app_at = journal
-        .find("app scopes: stopping app-graphical.slice")
-        .ok_or_else(|| format!("watcher journal has no app-slice stop:\n{journal}"))?;
+        .find("app scopes: app-graphical.slice: stop took")
+        .ok_or_else(|| format!("watcher journal has no finished app-slice stop:\n{journal}"))?;
     let target_at = journal
         .find("StopUnit gimbal-session.target")
         .ok_or_else(|| format!("watcher journal has no target stop:\n{journal}"))?;
@@ -1082,6 +1121,16 @@ fn hide_host_autostart() -> Result<(), String> {
     Ok(())
 }
 
+/// The unit `systemd-xdg-autostart-generator` makes for a desktop file:
+/// `app-<stem with the unit-name escapes>@autostart.service`. The stubs use
+/// only letters and dashes, so escaping `-` is enough.
+fn generated_autostart_unit(desktop_file: &str) -> String {
+    let stem = desktop_file
+        .strip_suffix(".desktop")
+        .unwrap_or(desktop_file);
+    format!("app-{}@autostart.service", stem.replace('-', "\\x2d"))
+}
+
 fn write_desktop_stub(
     path: &Path,
     name: &str,
@@ -1167,10 +1216,31 @@ fn test_autostart() -> Result<(), String> {
             "the stub ran while {SESSION_TARGET} was '{state}', not active"
         ));
     }
+    // "The GNOME log is empty" also passes if the generator never saw the
+    // stub. Prove the unit exists, that the target started it (so its
+    // ExecCondition ran), and only then that it logged nothing.
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let gnome_unit = generated_autostart_unit("gimbal-selftest-autostart-gnome.desktop");
+    let gnome_state = manager.unit_active_state(&gnome_unit)?;
+    if gnome_state == "not loaded" {
+        return Err(format!(
+            "{gnome_unit} was not generated; the generator never saw the stub"
+        ));
+    }
+    let gnome_started = manager.unit_property_u64(
+        &gnome_unit,
+        "org.freedesktop.systemd1.Unit",
+        "InactiveExitTimestampMonotonic",
+    )?;
+    if gnome_started == 0 {
+        return Err(format!(
+            "{gnome_unit} never left inactive; the target did not run its ExecCondition"
+        ));
+    }
+    std::thread::sleep(Duration::from_secs(1));
     if recorder_lines(&gnome_log) != 0 {
         return Err("the OnlyShowIn=GNOME stub ran under XDG_CURRENT_DESKTOP=mango".into());
     }
-    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
     if !manager.unit_is_active(SESSION_TARGET) {
         return Err(format!("{SESSION_TARGET} is not active while the stub ran"));
     }
@@ -1586,78 +1656,96 @@ fn describe_probe(answer: &str, expected: u64) -> String {
     }
 }
 
-/// Probe for the `LISTEN_*` variables `ExtraFileDescriptors` may inject.
+/// Probe for the `LISTEN_*` variables `ExtraFileDescriptors` injects.
 ///
-/// S1 measured that the pipe lands at fd 3 but did not check what else systemd
-/// puts in the service environment. `printenv` prints the names that are set;
-/// only the three (plus `LISTEN_PIDFDID`) are asked for, so no other value can
-/// appear.
-fn probe_listen_env() {
-    match probe_listen_env_inner() {
-        Ok(report) => println!("listen-env probe: {report}"),
-        Err(err) => println!("listen-env probe: inconclusive: {err}"),
+/// GNU `printenv NAME` prints only the value, with no `NAME=`, so the old
+/// parser could not see a positive and reported "none set" whatever systemd
+/// did. This uses the exit status instead: one oneshot unit per name, and the
+/// job's result says whether the name was set. Only names are reported; the
+/// value never leaves the unit (stdout is /dev/null).
+fn probe_listen_env(unset: &[&str]) -> Result<(), String> {
+    let label = if unset.is_empty() {
+        "no UnsetEnvironment"
+    } else {
+        "with Mango's UnsetEnvironment"
+    };
+    let set = probe_listen_env_inner(unset)?;
+    println!(
+        "listen-env probe ({label}): {}",
+        describe_listen_names(&set)
+    );
+    if unset.is_empty() {
+        let missing: Vec<&str> = units::LISTEN_VARS
+            .iter()
+            .copied()
+            .filter(|name| !set.iter().any(|found| found == name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("not set: {}", missing.join(" ")));
+        }
+    } else if !set.is_empty() {
+        return Err(format!("still set: {}", set.join(" ")));
     }
+    Ok(())
 }
 
-fn probe_listen_env_inner() -> Result<String, String> {
+fn probe_listen_env_inner(unset: &[&str]) -> Result<Vec<String>, String> {
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
     let dir = env::session_dir();
     env::prepare_session_dir(&dir).map_err(|e| format!("session dir: {e}"))?;
 
-    let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let (answer_read, answer_write) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let fds: Vec<(zbus::Fd<'static>, String)> =
-        vec![(zbus::Fd::from(write_end), "readiness".to_string())];
+    let mut set = Vec::new();
+    for name in units::LISTEN_VARS {
+        // A fresh pipe per unit: ExtraFileDescriptors is what makes systemd
+        // set the names, and the read end must stay open while the unit runs.
+        let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+        let fds: Vec<(zbus::Fd<'static>, String)> =
+            vec![(zbus::Fd::from(write_end), "readiness".to_string())];
 
-    let exec = units::exec_start(
-        Path::new("/usr/bin/printenv"),
-        &[
-            "LISTEN_FDS".into(),
-            "LISTEN_PID".into(),
-            "LISTEN_FDNAMES".into(),
-            "LISTEN_PIDFDID".into(),
-        ],
-    )?;
-    let mut props = units::base_service_properties("listen env probe", exec, &[], None);
-    for (name, value) in &mut props {
-        if name == "Type" {
-            *value = Variant::from("oneshot");
+        let exec = units::exec_start(Path::new("/usr/bin/printenv"), &[(*name).to_string()])?;
+        let mut props =
+            units::base_service_properties(&format!("listen env probe {name}"), exec, &[], None);
+        for (prop, value) in &mut props {
+            if prop == "Type" {
+                *value = Variant::from("oneshot");
+            }
+        }
+        props.push(("RemainAfterExit".into(), Variant::from(true)));
+        props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
+        // The exit status is the answer; never put the value in the journal.
+        props.push(("StandardOutput".into(), Variant::from("null")));
+        props.push(("StandardError".into(), Variant::from("null")));
+        if !unset.is_empty() {
+            let names: Vec<String> = unset.iter().map(|name| (*name).to_string()).collect();
+            props.push(("UnsetEnvironment".into(), Variant::from(names)));
+        }
+
+        let unit = format!(
+            "gimbal-listen-env-probe-{}.service",
+            name.to_ascii_lowercase()
+        );
+        let result = manager.start_transient(&unit, props);
+        // Keep the readiness pipe's read end open for the unit's lifetime.
+        let _read_end = read_end;
+        match result {
+            Ok(()) => {
+                let _ = manager.stop_unit(&unit);
+                set.push((*name).to_string());
+            }
+            // `printenv` exits 1 when the name is unset, which fails the
+            // oneshot job. Any other failure is not an answer.
+            Err(err) if err.contains("job result failed") => {}
+            Err(err) => return Err(format!("{name}: {err}")),
         }
     }
-    props.push(("RemainAfterExit".into(), Variant::from(true)));
-    props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
-    props.push((
-        "StandardOutputFileDescriptor".into(),
-        Variant::from(zbus::Fd::from(answer_write)),
-    ));
-
-    let unit = "gimbal-listen-env-probe.service";
-    let result = manager.start_transient(unit, props);
-    // Keep the readiness pipe's read end open for the probe's lifetime.
-    let _read_end = read_end;
-    let answer = read_pipe_line(&answer_read, Duration::from_secs(5))?;
-    let _ = manager.stop_unit(unit);
-    if let Err(err) = result {
-        // printenv exits 1 when any requested name is unset; its output is
-        // still the answer we want.
-        println!("  (the listen-env probe unit reported: {err})");
-    }
-    Ok(describe_listen_env(&answer))
+    Ok(set)
 }
 
-fn describe_listen_env(answer: &str) -> String {
-    let mut names = Vec::new();
-    for line in answer.lines() {
-        if let Some((name, value)) = line.split_once('=')
-            && !name.is_empty()
-        {
-            names.push(format!("{name}={value}"));
-        }
-    }
-    if names.is_empty() {
+fn describe_listen_names(set: &[String]) -> String {
+    if set.is_empty() {
         "none of LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES/LISTEN_PIDFDID is set".to_string()
     } else {
-        format!("set: {}", names.join(" "))
+        format!("set: {}", set.join(" "))
     }
 }
 
@@ -1717,14 +1805,31 @@ mod tests {
     }
 
     #[test]
-    fn listen_probe_reports_only_names_and_numbers() {
+    fn listen_probe_reports_names_only() {
         assert_eq!(
-            describe_listen_env("LISTEN_FDS=1\nLISTEN_PID=4242\nLISTEN_FDNAMES=readiness\n"),
-            "set: LISTEN_FDS=1 LISTEN_PID=4242 LISTEN_FDNAMES=readiness"
+            describe_listen_names(&["LISTEN_FDS".into(), "LISTEN_PID".into()]),
+            "set: LISTEN_FDS LISTEN_PID"
         );
         assert_eq!(
-            describe_listen_env(""),
+            describe_listen_names(&[]),
             "none of LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES/LISTEN_PIDFDID is set"
+        );
+    }
+
+    #[test]
+    fn environ_match_compares_names_not_values() {
+        let environ = b"PATH=/bin\0LISTEN_FDS=1\0LISTEN_FDS_EXTRA=2\0";
+        assert!(environ_has_name(environ, "LISTEN_FDS"));
+        assert!(!environ_has_name(environ, "LISTEN_PID"));
+        assert!(!environ_has_name(environ, "LISTEN"));
+        assert!(environ_has_name(environ, "LISTEN_FDS_EXTRA"));
+    }
+
+    #[test]
+    fn autostart_unit_name_matches_the_generator() {
+        assert_eq!(
+            generated_autostart_unit("gimbal-selftest-autostart-gnome.desktop"),
+            "app-gimbal\\x2dselftest\\x2dautostart\\x2dgnome@autostart.service"
         );
     }
 

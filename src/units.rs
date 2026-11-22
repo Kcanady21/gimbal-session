@@ -38,6 +38,15 @@ pub const APP_SLICE: &str = "app-graphical.slice";
 pub const BACKGROUND_SLICE: &str = "background-graphical.slice";
 pub const AUTOSTART_TARGET: &str = "xdg-desktop-autostart.target";
 
+/// systemd sets these for services that receive file descriptors. They name
+/// the parent's descriptors and must never leak into Mango or an application.
+pub const LISTEN_VARS: &[&str] = &[
+    "LISTEN_FDS",
+    "LISTEN_PID",
+    "LISTEN_FDNAMES",
+    "LISTEN_PIDFDID",
+];
+
 /// Per-start watcher unit. Naming it after the `start` pid means a leftover
 /// unit from an earlier start cannot block this one.
 pub fn watcher_unit(start_pid: i32) -> String {
@@ -46,7 +55,10 @@ pub fn watcher_unit(start_pid: i32) -> String {
 
 pub struct Manager {
     connection: Connection,
-    activation: Connection,
+    /// Only `start` and the selftest need the second connection, for D-Bus
+    /// activation environment changes and notifications. `app` does not, and
+    /// so does not pay for opening it.
+    activation: Option<Connection>,
 }
 
 fn is_no_such_unit(err: &zbus::Error) -> bool {
@@ -60,7 +72,22 @@ fn is_no_such_unit(err: &zbus::Error) -> bool {
 impl Manager {
     pub fn connect() -> zbus::Result<Self> {
         let connection = block_on(Connection::session())?;
-        let activation = block_on(Connection::session())?;
+        let activation = Some(block_on(Connection::session())?);
+        Self::subscribe(connection, activation)
+    }
+
+    /// A manager for `app`: one connection, and every method call bounded by
+    /// `timeout`. A busy user manager must not hold up a launcher.
+    pub fn connect_app(timeout: Duration) -> zbus::Result<Self> {
+        let connection = block_on(
+            zbus::connection::Builder::session()
+                .method_timeout(timeout)
+                .build(),
+        )?;
+        Self::subscribe(connection, None)
+    }
+
+    fn subscribe(connection: Connection, activation: Option<Connection>) -> zbus::Result<Self> {
         // systemd only emits manager signals (including JobRemoved) to
         // clients that subscribed. Without this, a fresh user manager sends
         // nothing and every job wait falls back to its timeout.
@@ -75,6 +102,12 @@ impl Manager {
             connection,
             activation,
         })
+    }
+
+    fn activation(&self) -> Result<&Connection, String> {
+        self.activation
+            .as_ref()
+            .ok_or_else(|| "this manager has no activation connection".to_string())
     }
 
     fn call(
@@ -311,6 +344,19 @@ impl Manager {
         self.property(&unit, iface, property_name)
     }
 
+    /// Read one `t`-typed property from a loaded unit's own interface.
+    pub fn unit_property_u64(
+        &self,
+        name: &str,
+        iface: &str,
+        property_name: &str,
+    ) -> Result<u64, String> {
+        let unit = self
+            .unit_object_opt(name)?
+            .ok_or_else(|| format!("{name} is not loaded"))?;
+        self.property_u64(&unit, iface, property_name)
+    }
+
     pub fn unit_control_group(&self, name: &str) -> Result<String, String> {
         self.unit_property(name, UNIT_IFACE, "ControlGroup")
     }
@@ -376,6 +422,23 @@ impl Manager {
             .deserialize()
             .map_err(|e| format!("Get {name} reply: {e}"))?;
         u32::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
+    }
+
+    /// Like `property`, for the properties typed `t` (e.g. a timestamp).
+    fn property_u64(&self, path: &str, iface: &str, name: &str) -> Result<u64, String> {
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            path,
+            Some(PROPERTIES),
+            "Get",
+            &(iface, name),
+        ))
+        .map_err(|e| format!("Get {iface}.{name}: {e}"))?;
+        let value: OwnedVariant = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Get {name} reply: {e}"))?;
+        u64::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
     }
 
     pub fn wait_for(&self, name: &str, wanted: &[&str], timeout: Duration) -> Result<(), String> {
@@ -472,7 +535,7 @@ impl Manager {
             return Ok(());
         }
         let map: BTreeMap<String, String> = values.iter().cloned().collect();
-        block_on(self.activation.call_method(
+        block_on(self.activation()?.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
@@ -495,11 +558,15 @@ impl Manager {
     /// Send a desktop notification, retrying for up to 30 seconds. Only the
     /// failure is logged.
     pub fn notify(&self, summary: &str, body: &str) {
+        let Ok(activation) = self.activation() else {
+            logging::warn("notification skipped: this manager has no activation connection");
+            return;
+        };
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let hints: BTreeMap<String, Variant<'static>> = BTreeMap::new();
             let actions: Vec<String> = Vec::new();
-            let result = block_on(self.activation.call_method(
+            let result = block_on(activation.call_method(
                 Some("org.freedesktop.Notifications"),
                 "/org/freedesktop/Notifications",
                 Some("org.freedesktop.Notifications"),

@@ -721,18 +721,14 @@ FIXTURE
 
     cat > "$fixtures/autostart-recorder" <<'FIXTURE'
 #!/bin/sh
-# Selftest fixture: record that autostart ran, and whether the session target
-# was already active. Then stay alive so teardown has something to stop.
+# Selftest fixture: record the session target's state once, at start, with no
+# polling. The generator puts this unit After=graphical-session.target, so it
+# should read active; a different state is the finding to explain.
 uid=$(id -u)
 log="/tmp/gimbal-s2-autostart-$uid.log"
 pid="/tmp/gimbal-s2-autostart-$uid.pid"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
-state=""
-for _ in $(seq 1 200); do
-    state=$(/usr/bin/systemctl --user is-active gimbal-session.target 2>/dev/null || true)
-    [ "$state" = active ] && break
-    sleep 0.05
-done
+state=$(/usr/bin/systemctl --user is-active gimbal-session.target 2>/dev/null || true)
 printf '%s %s\n' "$$" "$state" >> "$log"
 printf '%s\n' "$$" > "$pid"
 exec sleep 300

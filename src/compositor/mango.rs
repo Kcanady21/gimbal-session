@@ -70,10 +70,13 @@ pub fn unit_environment() -> Vec<(String, String)> {
 ///
 /// Mango's own argv is `-r 3 -s <constant>`. `readiness` is the write end of
 /// the readiness pipe; `ExtraFileDescriptors` hands it to the service, where
-/// systemd places it at fd 3. S1's `exec-fd3` shim and FIFO are gone: the
-/// canary probe showed `ExtraFileDescriptors` sets none of the `LISTEN_*`
-/// variables, so there is nothing for the shim to hide from Mango or its
-/// children.
+/// systemd places it at fd 3. S1's `exec-fd3` shim and FIFO are gone.
+///
+/// systemd also sets the four `LISTEN_*` names whenever it passes extra file
+/// descriptors (`exec-invoke.c`, `build_environment`), and every child Mango
+/// spawns would inherit them. `UnsetEnvironment` removes them after the
+/// manager's own variables are merged, so Mango still gets fd 3 but the names
+/// stay out of its environment.
 pub fn unit_properties(
     readiness: OwnedFd,
     compositor: &Path,
@@ -94,6 +97,11 @@ pub fn unit_properties(
     let fds: Vec<(zbus::Fd<'static>, String)> =
         vec![(zbus::Fd::from(readiness), "readiness".to_string())];
     props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
+    let unset: Vec<String> = units::LISTEN_VARS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    props.push(("UnsetEnvironment".into(), Variant::from(unset)));
     // oomd prefers to kill other cgroups before the compositor. The check only
     // applies when the cgroup owner matches the monitored ancestor's owner,
     // which Mango (a user unit) satisfies.

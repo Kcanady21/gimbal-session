@@ -386,8 +386,9 @@ impl Prepared {
         env::prepare_session_dir(&dir).map_err(|e| format!("session directory: {e}"))?;
         // The write end goes to Mango through ExtraFileDescriptors; systemd
         // places it at fd 3, which is what `-r 3` expects. The read end stays
-        // here. This replaces S1's FIFO + exec-fd3 shim: the canary probe
-        // showed ExtraFileDescriptors sets none of the LISTEN_* variables.
+        // here. This replaces S1's FIFO + exec-fd3 shim. systemd sets the
+        // LISTEN_* names whenever it passes extra descriptors, so the Mango
+        // unit unsets them (see `compositor::mango`).
         let (ready, ready_write) =
             rustix::pipe::pipe().map_err(|e| format!("readiness pipe: {e}"))?;
 

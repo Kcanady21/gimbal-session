@@ -36,14 +36,13 @@ const SCOPE_STOP_USEC: u64 = 10_000_000;
 /// A scope job should be immediate. Bound it so `app` cannot hang a launcher.
 const SCOPE_JOB_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Every manager method call from `app` is bounded: a busy user manager (for
+/// example during a reload) must not hold up a launcher.
+const SCOPE_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// systemd sets these for services that receive file descriptors. They name
 /// the parent's descriptors and must never leak into an application.
-pub const LISTEN_VARS: &[&str] = &[
-    "LISTEN_FDS",
-    "LISTEN_PID",
-    "LISTEN_FDNAMES",
-    "LISTEN_PIDFDID",
-];
+pub const LISTEN_VARS: &[&str] = units::LISTEN_VARS;
 
 /// Starts a transient scope. Tests inject a failing implementation.
 pub trait ScopeStarter {
@@ -59,7 +58,8 @@ struct SystemdScope;
 
 impl ScopeStarter for SystemdScope {
     fn start_scope(&self, unit: &str, description: &str, slice: &str) -> Result<(), String> {
-        let manager = units::Manager::connect().map_err(|err| err.to_string())?;
+        let manager =
+            units::Manager::connect_app(SCOPE_CALL_TIMEOUT).map_err(|err| err.to_string())?;
         let props = vec![
             (
                 "Description".to_string(),
@@ -276,8 +276,7 @@ fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Result<Path
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
     let mut saw_non_executable = false;
-    for dir in path.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
+    for dir in path_dirs(&path) {
         let candidate = Path::new(dir).join(command);
         match std::fs::metadata(&candidate) {
             Ok(metadata) if metadata.is_file() && is_executable(&metadata) => {
@@ -292,6 +291,12 @@ fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Result<Path
     } else {
         Err(ResolveError::NotFound)
     }
+}
+
+/// `PATH` entries, with the empty entry skipped. POSIX says an empty entry
+/// means the current directory; in a launcher that is a trap, not a feature.
+fn path_dirs(path: &str) -> impl Iterator<Item = &str> {
+    path.split(':').filter(|dir| !dir.is_empty())
 }
 
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
@@ -476,6 +481,15 @@ mod tests {
         assert!(parse_args(&["--bogus".into(), "--".into(), "x".into()]).is_err());
         let parsed = parse_args(&["--".into(), "x".into(), "-v".into()]).expect("parsed");
         assert_eq!(parsed.args, vec!["-v".to_string()]);
+    }
+
+    #[test]
+    fn empty_path_entries_are_skipped() {
+        assert_eq!(
+            path_dirs(":/usr/bin::/bin:").collect::<Vec<_>>(),
+            vec!["/usr/bin", "/bin"]
+        );
+        assert_eq!(path_dirs(":").count(), 0);
     }
 
     #[test]

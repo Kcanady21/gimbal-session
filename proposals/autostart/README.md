@@ -12,4 +12,10 @@ systemctl --user daemon-reload
 ```
 
 The table in `notes/S2.md` explains why each entry is recommended for hiding.
+`geoclue-demo-agent` is the judgement call: hiding continues today's "no
+location" behaviour for `system=false` clients (Firefox, the location portal);
+keeping it grants location without a prompt. Hiding is the privacy default.
+Hiding `org.gnome.Evolution-alarm-notify` only matters if Kyle uses an
+Evolution Data Server calendar.
+
 Nothing here is applied by S2; Kyle applies it in S5.
