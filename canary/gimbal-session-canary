@@ -348,16 +348,6 @@ cleanup_command() {
         [ -n "$path" ] || continue
         delete_snapshot "$path" || true
     done < <(snapshot_paths)
-    # Remove staging directories left by the pre-r1 script.
-    if [ -d "$RESULTS_ROOT" ]; then
-        while IFS= read -r path; do
-            [ -n "$path" ] || continue
-            case "$path" in
-                "$RESULTS_ROOT"/.staging-"$PREFIX"*) rm -rf -- "$path" ;;
-            esac
-        done < <(find "$RESULTS_ROOT" -mindepth 1 -maxdepth 1 -type d \
-            -name ".staging-${PREFIX}*" 2>/dev/null || true)
-    fi
     log "cleanup: done"
     if [ -z "$(machine_names)" ] && ! snapshot_present; then
         log "verified: no gimbal-canary machine or snapshot is left"
@@ -627,7 +617,10 @@ prepare_snapshot() {
         log "installed user unit $(basename "$unit")"
     done
 
-    mkdir -p "$root/etc/gimbal-session"
+    # The script runs with umask 0077, so `mkdir -p` leaves a root-only 0700
+    # directory. gs cannot traverse that, and `Path::is_file()` then reports
+    # the allow-file as missing, so every directory gs must reach is 0755.
+    install -d -m 0755 -o root -g root "$root/etc/gimbal-session"
     : > "$root/etc/gimbal-session/selftest-allowed"
     chmod 0644 "$root/etc/gimbal-session/selftest-allowed"
     log "created /etc/gimbal-session/selftest-allowed"
@@ -644,7 +637,7 @@ prepare_snapshot() {
 install_selftest_files() {
     local root=$1 fixtures
     fixtures="$root/usr/lib/gimbal-session/selftest"
-    mkdir -p "$fixtures"
+    install -d -m 0755 -o root -g root "$root/usr/lib/gimbal-session" "$fixtures"
 
     cat > "$fixtures/never-ready" <<'FIXTURE'
 #!/bin/sh
