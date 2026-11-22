@@ -28,6 +28,7 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
+const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub const MANGO_UNIT: &str = "gimbal-mango.service";
@@ -207,11 +208,11 @@ impl Manager {
     }
 
     pub fn unit_main_pid(&self, name: &str) -> Result<Option<i32>, String> {
+        let iface = main_pid_interface(name)?;
         let unit = self
             .unit_object_opt(name)?
             .ok_or_else(|| format!("{name} is not loaded"))?;
-        let value = self.property(&unit, UNIT_IFACE, "MainPID")?;
-        let pid: u32 = value.parse().map_err(|_| "bad MainPID".to_string())?;
+        let pid = self.property_u32(&unit, iface, "MainPID")?;
         Ok(if pid == 0 { None } else { Some(pid as i32) })
     }
 
@@ -251,6 +252,23 @@ impl Manager {
             .deserialize()
             .map_err(|e| format!("Get {name} reply: {e}"))?;
         String::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
+    }
+
+    /// Like `property`, for the properties typed `u` (e.g. `MainPID`).
+    fn property_u32(&self, path: &str, iface: &str, name: &str) -> Result<u32, String> {
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            path,
+            Some(PROPERTIES),
+            "Get",
+            &(iface, name),
+        ))
+        .map_err(|e| format!("Get {iface}.{name}: {e}"))?;
+        let value: OwnedVariant = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Get {name} reply: {e}"))?;
+        u32::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
     }
 
     pub fn wait_for(&self, name: &str, wanted: &[&str], timeout: Duration) -> Result<(), String> {
@@ -439,6 +457,18 @@ fn wait_job(stream: &mut MessageStream, job: &str, timeout: Duration) -> Result<
     }))
 }
 
+/// `MainPID` is a property of the per-type interface, not of `Unit`; asking
+/// `Unit` answers `UnknownProperty` (canary run 3).
+fn main_pid_interface(name: &str) -> Result<&'static str, String> {
+    if name.ends_with(".service") {
+        Ok(SERVICE_IFACE)
+    } else {
+        Err(format!(
+            "{name} is not a service; MainPID is a per-type property"
+        ))
+    }
+}
+
 fn job_removed(message: &zbus::Message, job: &str) -> Option<Result<String, String>> {
     let body = message.body();
     let (_, path, _unit, result) = body
@@ -533,6 +563,12 @@ mod tests {
     fn exec_start_uses_the_short_transient_form() {
         let exec = exec_start(Path::new("/usr/bin/gimbal-session"), &["watch".into()]).unwrap();
         assert_eq!(exec.value_signature().to_string(), "a(sasb)");
+    }
+
+    #[test]
+    fn main_pid_is_read_from_the_service_interface() {
+        assert_eq!(main_pid_interface("gimbal-mango.service").unwrap(), SERVICE_IFACE);
+        assert!(main_pid_interface("gimbal-session.target").is_err());
     }
 
     #[test]

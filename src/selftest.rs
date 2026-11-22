@@ -316,7 +316,7 @@ fn test_readiness() -> Result<(), String> {
         .status()
         .map_err(|e| format!("spawn stop: {e}"))?;
     session.wait_exit(Duration::from_secs(30))?;
-    wait_clean(Duration::from_secs(30))
+    wait_clean(Duration::from_secs(90))
 }
 
 // ---------------------------------------------------------------------------
@@ -395,11 +395,8 @@ fn test_environment_restore() -> Result<(), String> {
     let after = manager.environment_bytes()?;
     if before != after {
         return Err(format!(
-            "environment after teardown is not byte-identical:\n{}record:\n{before_record}before:\n{before_text}after:\n{after_text}",
+            "environment after teardown is not byte-identical:\n{}record:\n{record_text}",
             line_diff(&before, &after),
-            before_record = record_text,
-            before_text = String::from_utf8_lossy(&before),
-            after_text = String::from_utf8_lossy(&after),
         ));
     }
     println!("  {} bytes before and after", before.len());
@@ -472,7 +469,7 @@ fn test_kill_start() -> Result<(), String> {
     }
 
     session.kill()?;
-    wait_clean(Duration::from_secs(30))?;
+    wait_clean(Duration::from_secs(90))?;
 
     let after = Manager::connect()
         .map_err(|e| format!("user manager: {e}"))?
@@ -510,7 +507,7 @@ fn test_kill_mango() -> Result<(), String> {
     if manager.unit_is_active(MANGO_UNIT) {
         return Err("Mango was restarted after a crash".into());
     }
-    wait_clean(Duration::from_secs(30))?;
+    wait_clean(Duration::from_secs(90))?;
     let after = manager.environment_bytes()?;
     if before != after {
         return Err("environment was not restored after the Mango crash".into());
@@ -662,7 +659,7 @@ fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<
     )
     .map_err(|e| format!("kill Mango: {e}"))?;
     session.wait_exit(Duration::from_secs(40))?;
-    wait_clean(Duration::from_secs(30))?;
+    wait_clean(Duration::from_secs(90))?;
     if recorder_lines(recorder_log) != before {
         return Err("a failure after readiness triggered the fallback".into());
     }
@@ -832,8 +829,6 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
     let dir = env::session_dir();
     env::prepare_session_dir(&dir).map_err(|e| format!("session dir: {e}"))?;
-    let out = dir.join("extra-fd-probe.out");
-    let _ = std::fs::remove_file(&out);
 
     let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
     let fd = zbus::Fd::from(write_end);
@@ -849,10 +844,6 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     }
     props.push(("RemainAfterExit".into(), Variant::from(true)));
     props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
-    props.push((
-        "StandardOutput".into(),
-        Variant::from(format!("file:{}", out.display())),
-    ));
 
     let unit = "gimbal-extra-fd-probe.service";
     let result = manager.start_transient(unit, props);
@@ -861,19 +852,27 @@ fn probe_extra_fds_inner() -> Result<String, String> {
     let _keep_open = read_end;
     match result {
         Ok(()) => {
-            std::thread::sleep(Duration::from_millis(500));
-            let text = std::fs::read_to_string(&out).unwrap_or_default();
-            let _ = std::fs::remove_file(&out);
+            // A user manager refuses StandardOutput=file:, so the answer is
+            // read back from the journal; journald needs a moment to flush.
+            let mut text = String::new();
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(200));
+                text = Command::new("/usr/bin/journalctl")
+                    .args(["--user", "--unit", unit, "--no-pager", "-o", "cat"])
+                    .output()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default();
+                if text.contains("pipe:") || text.contains("No such") {
+                    break;
+                }
+            }
             let _ = manager.stop_unit(unit);
             Ok(format!(
-                "ExtraFileDescriptors accepted; readlink /proc/self/fd/3 -> {}",
+                "ExtraFileDescriptors accepted; unit output: {}",
                 text.trim()
             ))
         }
-        Err(err) => {
-            let _ = std::fs::remove_file(&out);
-            Ok(format!("ExtraFileDescriptors rejected: {err}"))
-        }
+        Err(err) => Ok(format!("ExtraFileDescriptors rejected: {err}")),
     }
 }
 

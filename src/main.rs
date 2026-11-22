@@ -781,16 +781,28 @@ pub(crate) enum Origin {
     Selftest,
 }
 
-fn acquire_lock() -> Result<Option<std::fs::File>, String> {
+fn acquire_lock() -> Result<std::fs::File, String> {
     let path = env::lock_path();
     let file = match env::open_lock(&path) {
         Ok(file) => file,
         Err(err) => return Err(format!("cannot open teardown lock: {err}")),
     };
-    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
-        Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
-        Err(err) => Err(format!("cannot take teardown lock: {err}")),
+    // A watcher or a signalled `start` may still be tearing down. Wait for it
+    // instead of returning success without doing anything: a silent no-op left
+    // the session half torn down and every later test ran on that state
+    // (canary run 4).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(err) if err == rustix::io::Errno::WOULDBLOCK => {
+                if Instant::now() >= deadline {
+                    return Err("another teardown is still running after 30 s".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(format!("cannot take teardown lock: {err}")),
+        }
     }
 }
 
@@ -799,13 +811,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     // calls it ahead of its first start) and the lock lives inside it.
     env::prepare_session_dir(&env::session_dir())
         .map_err(|e| format!("session directory: {e}"))?;
-    let _lock = match acquire_lock()? {
-        Some(lock) => lock,
-        None => {
-            logging::info("teardown already in progress");
-            return Ok(());
-        }
-    };
+    let _lock = acquire_lock()?;
     let manager = match units::Manager::connect() {
         Ok(manager) => manager,
         Err(err) => {
@@ -918,12 +924,11 @@ fn restore_environment(manager: &units::Manager) -> Result<(), String> {
         }
     }
 
-    if !set.is_empty() {
-        manager.set_environment(&set)?;
-    }
-    if !unset.is_empty() {
-        manager.unset_environment(&unset)?;
-    }
+    // The activation environment goes first: the D-Bus daemon forwards
+    // `UpdateActivationEnvironment` to the manager as `SetEnvironment`, and an
+    // "unset" there is an empty value, which would leave `NAME=` behind in the
+    // manager environment (canary run 3). Restoring the manager last overwrites
+    // that forward with the exact previous state.
     if !set.is_empty() || !unset.is_empty() {
         let activation_set: Vec<(String, String)> = record
             .entries
@@ -939,6 +944,12 @@ fn restore_environment(manager: &units::Manager) -> Result<(), String> {
         if let Err(err) = manager.unset_activation_environment(&unset) {
             logging::warn(&format!("restoring D-Bus activation environment: {err}"));
         }
+    }
+    if !set.is_empty() {
+        manager.set_environment(&set)?;
+    }
+    if !unset.is_empty() {
+        manager.unset_environment(&unset)?;
     }
     logging::info(&format!(
         "restored {} names: {}",
