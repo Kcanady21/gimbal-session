@@ -1146,7 +1146,7 @@ fn write_desktop_stub(
 
 /// Read-only state dump for a 6e failure. `systemctl --user` runs as the
 /// selftest user and shares the manager the test is talking to.
-fn autostart_diagnostics(uid: u32) -> String {
+fn autostart_diagnostics(uid: u32, unit: &str) -> String {
     let mut out = String::new();
     let generated = PathBuf::from(format!("/run/user/{uid}/systemd/generator.late"));
     out.push_str(&format!("generator.late {}:\n", generated.display()));
@@ -1158,12 +1158,19 @@ fn autostart_diagnostics(uid: u32) -> String {
                 .collect();
             names.sort();
             for name in names {
-                out.push_str(&format!("  {name}\n"));
+                out.push_str(&format!("  {name:?}\n"));
             }
         }
         Err(err) => out.push_str(&format!("  read: {err}\n")),
     }
     for args in [
+        vec!["cat", unit],
+        vec![
+            "show",
+            unit,
+            "-p",
+            "Id,LoadState,LoadError,ActiveState",
+        ],
         vec![
             "show",
             AUTOSTART_TARGET,
@@ -1246,8 +1253,8 @@ fn test_autostart() -> Result<(), String> {
     let run_state = manager.unit_active_state(&run_unit)?;
     if run_state == "not loaded" {
         return Err(format!(
-            "{run_unit} was not generated after daemon-reload; the generator never saw the stub\n{}",
-            autostart_diagnostics(uid)
+            "{run_unit:?} was not generated after daemon-reload; the generator never saw the stub\n{}",
+            autostart_diagnostics(uid, &run_unit)
         ));
     }
     println!(
@@ -1275,7 +1282,7 @@ fn test_autostart() -> Result<(), String> {
             return Err(format!(
                 "the autostart stub did not run within 10 s; start log:\n{}\n{}",
                 std::fs::read_to_string(&session.log).unwrap_or_default(),
-                autostart_diagnostics(uid)
+                autostart_diagnostics(uid, &run_unit)
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
