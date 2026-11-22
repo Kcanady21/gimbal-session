@@ -264,7 +264,9 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
    `loginctl show-session <id> --property=Type --property=Class
    --property=State` for every session found; `systemctl list-units
    --state=running`. The exit code is `PIPESTATUS[0]` and is written next to
-   the capture. All captures live in `<state>`.
+   the capture. All captures live in `<state>`. The selftest's own session is
+   recorded by its test 1 output (`selftest-*.out`); the external `loginctl`
+   capture covers the second session the script creates.
 10. Results: `setpriv --reuid=kyle --regid=kyle --init-groups -- tee --
     <out>/<name>` from the root-private captures. A symlink at the
     destination can only reach a file Kyle can already write.
