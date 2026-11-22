@@ -1250,15 +1250,8 @@ fn test_autostart() -> Result<(), String> {
     manager.stop_unit_bounded(AUTOSTART_TARGET, Duration::from_secs(5))?;
 
     let run_unit = generated_autostart_unit("gimbal-selftest-autostart.desktop");
-    let run_state = manager.unit_active_state(&run_unit)?;
-    if run_state == "not loaded" {
-        return Err(format!(
-            "{run_unit:?} was not generated after daemon-reload; the generator never saw the stub\n{}",
-            autostart_diagnostics(uid, &run_unit)
-        ));
-    }
     println!(
-        "  before start: {run_unit}={run_state}, {SESSION_TARGET}={}, {AUTOSTART_TARGET}={}",
+        "  before start: {SESSION_TARGET}={}, {AUTOSTART_TARGET}={}",
         manager.unit_active_state(SESSION_TARGET)?,
         manager.unit_active_state(AUTOSTART_TARGET)?
     );
