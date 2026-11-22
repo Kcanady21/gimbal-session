@@ -38,6 +38,11 @@ impl State {
         }
         match (&self.last_identity, current) {
             (Some(last), Some(current)) => last == current,
+            // A failure recorded while `compositor.path` was missing has no
+            // identity. Give that one managed retry too, exactly like a
+            // changed identity: if it fails again, the new identity is stored
+            // and the path is skipped from then on.
+            (None, Some(_)) => false,
             _ => true,
         }
     }
@@ -63,16 +68,26 @@ impl State {
     }
 }
 
-pub fn state_path() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
+fn state_base(
+    xdg_state_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    xdg_runtime_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    xdg_state_home
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
+            home.map(|h| h.join(".local/state"))
                 .filter(|p| p.is_absolute())
-        });
+        })
+        .or_else(|| xdg_runtime_dir.filter(|p| p.is_absolute()))
+}
+
+pub fn state_path() -> PathBuf {
+    let base = state_base(
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    );
     match base {
         Some(base) => base.join("gimbal-session/fallback"),
         // Never the shared /tmp. The session directory is already user-private
@@ -270,6 +285,9 @@ mod tests {
         assert!(state.should_skip_managed(Some(&identity)));
         // An unknown current identity cannot prove the compositor changed.
         assert!(state.should_skip_managed(None));
+        // A failure stored without an identity still gets one managed retry.
+        state.last_identity = None;
+        assert!(!state.should_skip_managed(Some(&identity)));
         let changed = FileIdentity {
             dev: 1,
             ino: 9,
@@ -277,6 +295,27 @@ mod tests {
             mtime: 4,
         };
         assert!(!state.should_skip_managed(Some(&changed)));
+    }
+
+    #[test]
+    fn state_base_ignores_relative_paths() {
+        assert_eq!(
+            state_base(
+                Some("/x".into()),
+                Some("/h".into()),
+                Some("/r".into())
+            ),
+            Some("/x".into())
+        );
+        assert_eq!(
+            state_base(Some("rel".into()), Some("/h".into()), Some("/r".into())),
+            Some("/h/.local/state".into())
+        );
+        assert_eq!(
+            state_base(None, Some("rel".into()), Some("/r".into())),
+            Some("/r".into())
+        );
+        assert_eq!(state_base(None, None, Some("rel".into())), None);
     }
 
     #[test]

@@ -100,12 +100,8 @@ fn selftest_allowed() -> bool {
     Path::new(SELFTEST_ALLOWED).is_file()
 }
 
-fn current_exe() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default()
-}
-
 fn process_alive(id: &ProcessId) -> bool {
-    id.is_alive(&current_exe())
+    id.is_alive()
 }
 
 // ---------------------------------------------------------------------------
@@ -631,10 +627,7 @@ fn peer_descends_from(peer: i32, mango: i32, self_exe: &Path) -> bool {
 
 fn peer_exe_is(pid: i32, expected: &Path) -> bool {
     match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(path) => match (path.canonicalize(), expected.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => path == expected,
-        },
+        Ok(path) => crate::process::exe_link_matches(&path, expected),
         Err(_) => false,
     }
 }

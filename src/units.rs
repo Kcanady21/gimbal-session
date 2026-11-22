@@ -57,6 +57,16 @@ impl Manager {
     pub fn connect() -> zbus::Result<Self> {
         let connection = block_on(Connection::session())?;
         let activation = block_on(Connection::session())?;
+        // systemd only emits manager signals (including JobRemoved) to
+        // clients that subscribed. Without this, a fresh user manager sends
+        // nothing and every job wait falls back to its timeout.
+        block_on(connection.call_method(
+            Some(SYSTEMD),
+            SYSTEMD_PATH,
+            Some(MANAGER),
+            "Subscribe",
+            &(),
+        ))?;
         Ok(Self {
             connection,
             activation,
@@ -107,17 +117,28 @@ impl Manager {
         job: &str,
         wanted: &[&str],
     ) -> Result<(), String> {
-        match wait_job(stream, job, Duration::from_secs(20)) {
+        let started = Instant::now();
+        let (outcome, source) = match wait_job(stream, job, Duration::from_secs(20)) {
             Ok(result) if result == "done" => {
                 // Backstop: the signal says done, but confirm the unit state.
-                self.wait_for(name, wanted, Duration::from_secs(2))
+                (self.wait_for(name, wanted, Duration::from_secs(2)), "signal")
             }
-            Ok(result) => Err(format!("{action} {name}: job result {result}")),
+            Ok(result) => (
+                Err(format!("{action} {name}: job result {result}")),
+                "signal",
+            ),
             Err(err) => {
                 logging::warn(&format!("{action} {name}: {err}; polling as a backstop"));
-                self.wait_for(name, wanted, Duration::from_secs(2))
+                (self.wait_for(name, wanted, Duration::from_secs(2)), "poll")
             }
-        }
+        };
+        // One line, no values: the source and duration are what Part C checks
+        // (a poll or a wait over 2 s is a finding, not a silent success).
+        logging::info(&format!(
+            "{action} {name}: job finished from the {source} after {} ms",
+            started.elapsed().as_millis()
+        ));
+        outcome
     }
 
     /// Start a unit and wait until it reports `active`.

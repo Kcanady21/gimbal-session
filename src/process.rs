@@ -29,10 +29,13 @@ impl ProcessId {
         Self::capture(std::process::id() as i32)
     }
 
-    /// True only if the pid still has the recorded start time *and* its
-    /// executable is `expected`. A reused pid fails the first test.
-    pub fn is_alive(&self, expected_exe: &Path) -> bool {
-        start_time(self.pid) == Some(self.start_time) && exe_is(self.pid, expected_exe)
+    /// True only if the pid still has the recorded start time. A reused pid
+    /// fails that test. The executable is deliberately *not* compared: when
+    /// the installed binary is replaced while `start` runs, the kernel's
+    /// `/proc/<pid>/exe` link gains a ` (deleted)` suffix, which would make a
+    /// live session look dead.
+    pub fn is_alive(&self) -> bool {
+        start_time(self.pid) == Some(self.start_time)
     }
 
     pub fn serialize(&self) -> String {
@@ -64,14 +67,25 @@ pub fn parse_start_time(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// True if `/proc/<pid>/exe` resolves to `expected`.
-pub fn exe_is(pid: i32, expected: &Path) -> bool {
-    match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(path) => match (path.canonicalize(), expected.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => path == expected,
-        },
-        Err(_) => false,
+/// True if a `/proc/<pid>/exe` link (`link`) points at `expected`.
+///
+/// When an executable is replaced or removed while it runs, the kernel
+/// appends ` (deleted)` to `/proc/<pid>/exe`, and `current_exe()` in the
+/// running process returns that suffixed path. Strip the suffix from both
+/// sides before comparing, so a replaced binary is still recognised.
+pub fn exe_link_matches(link: &Path, expected: &Path) -> bool {
+    let link = strip_deleted(link);
+    let expected = strip_deleted(expected);
+    match (link.canonicalize(), expected.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => link == expected,
+    }
+}
+
+fn strip_deleted(path: &Path) -> std::path::PathBuf {
+    match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(stripped) => std::path::PathBuf::from(stripped),
+        None => path.to_path_buf(),
     }
 }
 
@@ -153,16 +167,31 @@ mod tests {
     #[test]
     fn own_process_is_alive() {
         let me = ProcessId::current().expect("own /proc entry");
-        let exe = std::env::current_exe().expect("current_exe");
-        assert!(me.is_alive(&exe));
+        assert!(me.is_alive());
     }
 
     #[test]
     fn a_wrong_start_time_is_not_alive() {
         let mut me = ProcessId::current().expect("own /proc entry");
-        let exe = std::env::current_exe().expect("current_exe");
         me.start_time = me.start_time.wrapping_add(1);
-        assert!(!me.is_alive(&exe));
+        assert!(!me.is_alive());
+    }
+
+    #[test]
+    fn a_deleted_exe_link_still_matches() {
+        let expected = Path::new("/usr/bin/gimbal-session");
+        assert!(exe_link_matches(
+            Path::new("/usr/bin/gimbal-session (deleted)"),
+            expected
+        ));
+        assert!(exe_link_matches(
+            Path::new("/usr/bin/gimbal-session"),
+            Path::new("/usr/bin/gimbal-session (deleted)")
+        ));
+        assert!(!exe_link_matches(
+            Path::new("/usr/bin/something-else (deleted)"),
+            expected
+        ));
     }
 
     #[test]
