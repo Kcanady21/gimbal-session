@@ -14,8 +14,7 @@ fn exec_fd3_reaches_the_fifo() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let fifo = dir.join("ready.fifo");
     let _ = std::fs::remove_file(&fifo);
-    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, Mode::from_bits_truncate(0o600))
-        .expect("mkfifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, Mode::from_bits_truncate(0o600)).expect("mkfifo");
 
     // Hold the read end open so the shim's O_WRONLY open succeeds.
     let _reader = rustix::fs::open(

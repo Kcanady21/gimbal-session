@@ -18,7 +18,7 @@ use crate::env::{self, write_atomic};
 use crate::fallback;
 use crate::logind;
 use crate::process::ProcessId;
-use crate::units::{self, Manager, MANGO_UNIT, SESSION_TARGET, watcher_unit};
+use crate::units::{self, MANGO_UNIT, Manager, SESSION_TARGET, watcher_unit};
 use crate::{Origin, SELFTEST_ALLOWED, SELFTEST_ENV, config};
 
 const STUB_UNIT: &str = "gimbal-selftest-stub.service";
@@ -29,9 +29,7 @@ const FALLBACK_RECORDER: &str = "/usr/lib/gimbal-session/selftest/fallback-recor
 
 pub fn run() -> ExitCode {
     if !Path::new(SELFTEST_ALLOWED).is_file() {
-        eprintln!(
-            "gimbal-session: selftest refuses to run without {SELFTEST_ALLOWED}"
-        );
+        eprintln!("gimbal-session: selftest refuses to run without {SELFTEST_ALLOWED}");
         return ExitCode::from(2);
     }
     if !Path::new(FIXTURE_DIR).is_dir() {
@@ -250,8 +248,7 @@ fn test_readiness() -> Result<(), String> {
     // A finalize from outside Mango's tree must be rejected. We bind the real
     // socket path, spawn `finalize` as our own child, but tell the validator
     // that Mango is PID 1.
-    env::prepare_session_dir(&env::session_dir())
-        .map_err(|e| format!("session dir: {e}"))?;
+    env::prepare_session_dir(&env::session_dir()).map_err(|e| format!("session dir: {e}"))?;
     let socket = env::socket_path();
     let _ = std::fs::remove_file(&socket);
     let old = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
@@ -283,7 +280,9 @@ fn test_readiness() -> Result<(), String> {
         Ok(_) => return Err("a finalize from outside Mango's tree was accepted".into()),
         Err(reason) => {
             if !reason.contains("peer is not a child of Mango") {
-                return Err(format!("foreign finalize rejected for the wrong reason: {reason}"));
+                return Err(format!(
+                    "foreign finalize rejected for the wrong reason: {reason}"
+                ));
             }
             println!("  foreign finalize rejected: {reason}");
         }
@@ -382,7 +381,10 @@ fn test_environment_restore() -> Result<(), String> {
     let entries = vec![
         ("XCURSOR_SIZE".to_string(), "41".to_string()),
         ("XDG_SESSION_DESKTOP".to_string(), "mango".to_string()),
-        ("WAYLAND_DISPLAY".to_string(), "wayland-selftest".to_string()),
+        (
+            "WAYLAND_DISPLAY".to_string(),
+            "wayland-selftest".to_string(),
+        ),
     ];
     let me = ProcessId::current().ok_or("cannot read /proc/self/stat")?;
     let watcher = watcher_unit(me.pid);
@@ -570,7 +572,9 @@ fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<
     run_start_to_exit("s9b", Duration::from_secs(40))?;
     let count = fallback::read(marker).count;
     if count != 2 {
-        return Err(format!("second failure left counter at {count}, expected 2"));
+        return Err(format!(
+            "second failure left counter at {count}, expected 2"
+        ));
     }
 
     // Third start goes straight to fallback, without another managed attempt.
@@ -653,11 +657,8 @@ fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<
     let pid = manager
         .unit_main_pid(MANGO_UNIT)?
         .ok_or("Mango has no main PID")?;
-    kill_process(
-        Pid::from_raw(pid).ok_or("bad Mango PID")?,
-        Signal::KILL,
-    )
-    .map_err(|e| format!("kill Mango: {e}"))?;
+    kill_process(Pid::from_raw(pid).ok_or("bad Mango PID")?, Signal::KILL)
+        .map_err(|e| format!("kill Mango: {e}"))?;
     session.wait_exit(Duration::from_secs(40))?;
     wait_clean(Duration::from_secs(90))?;
     if recorder_lines(recorder_log) != before {

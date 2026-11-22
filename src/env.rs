@@ -48,7 +48,10 @@ pub fn start_pid_path() -> PathBuf {
 }
 
 pub fn write_start_pid(me: &ProcessId) -> io::Result<()> {
-    write_atomic(&start_pid_path(), format!("{}\n", me.serialize()).as_bytes())
+    write_atomic(
+        &start_pid_path(),
+        format!("{}\n", me.serialize()).as_bytes(),
+    )
 }
 
 pub fn read_start_pid() -> io::Result<Option<ProcessId>> {
@@ -101,7 +104,11 @@ pub fn open_nofollow(path: &Path, write: bool) -> io::Result<std::fs::File> {
     } else {
         OFlags::RDONLY
     };
-    let mode = if write { Mode::from_bits_truncate(0o600) } else { Mode::empty() };
+    let mode = if write {
+        Mode::from_bits_truncate(0o600)
+    } else {
+        Mode::empty()
+    };
     let fd = open(path, flags, mode)?;
     Ok(std::fs::File::from(fd))
 }
@@ -212,7 +219,9 @@ impl Record {
             let mut parts = line.split_whitespace();
             match parts.next() {
                 Some("unit") => {
-                    let value = parts.next().ok_or_else(|| format!("line {}: missing unit", idx + 2))?;
+                    let value = parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing unit", idx + 2))?;
                     if parts.next().is_some() || !value.ends_with(".service") {
                         return Err(format!("line {}: bad unit", idx + 2));
                     }
@@ -248,7 +257,10 @@ impl Record {
                     let name = parts
                         .next()
                         .ok_or_else(|| format!("line {}: missing name", idx + 2))?;
-                    if !is_valid_env_name(name) || DENYLIST.contains(&name) || !seen.insert(name.to_string()) {
+                    if !is_valid_env_name(name)
+                        || DENYLIST.contains(&name)
+                        || !seen.insert(name.to_string())
+                    {
                         return Err(format!("line {}: bad or repeated name", idx + 2));
                     }
                     if kind == "unset" {
@@ -268,7 +280,8 @@ impl Record {
                         if parts.next().is_some() {
                             return Err(format!("line {}: trailing data", idx + 2));
                         }
-                        let bytes = hex_decode(hex).ok_or_else(|| format!("line {}: bad hex", idx + 2))?;
+                        let bytes =
+                            hex_decode(hex).ok_or_else(|| format!("line {}: bad hex", idx + 2))?;
                         let value = String::from_utf8(bytes)
                             .map_err(|_| format!("line {}: value is not UTF-8", idx + 2))?;
                         entries.push((name.to_string(), Previous::Value(value)));
@@ -295,12 +308,14 @@ pub fn read_record(path: &Path) -> io::Result<Option<Record>> {
     };
     let meta = file.metadata()?;
     if meta.len() > 256 * 1024 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "record too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record too large",
+        ));
     }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let record = Record::parse(&text)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let record = Record::parse(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(record))
 }
 
@@ -353,7 +368,10 @@ mod tests {
             },
             watcher: "gimbal-session-bindpid-4242.service".into(),
             entries: vec![
-                ("WAYLAND_DISPLAY".into(), Previous::Value("wayland-1".into())),
+                (
+                    "WAYLAND_DISPLAY".into(),
+                    Previous::Value("wayland-1".into()),
+                ),
                 ("XCURSOR_SIZE".into(), Previous::Unset),
             ],
         }
@@ -391,10 +409,7 @@ mod tests {
                 start_time: 2,
             },
             watcher: "gimbal-session-bindpid-1.service".into(),
-            entries: vec![(
-                "DISPLAY".into(),
-                Previous::Value("line1\nline2\t=x".into()),
-            )],
+            entries: vec![("DISPLAY".into(), Previous::Value("line1\nline2\t=x".into()))],
         };
         let text = record.serialize();
         assert_eq!(text.lines().count(), 5);

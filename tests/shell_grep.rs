@@ -40,7 +40,12 @@ fn no_shell_in_src() {
             }
             for needle in forbidden {
                 if line.contains(needle) {
-                    hits.push(format!("{}:{}: {}", file.display(), line_no + 1, line.trim()));
+                    hits.push(format!(
+                        "{}:{}: {}",
+                        file.display(),
+                        line_no + 1,
+                        line.trim()
+                    ));
                 }
             }
         }

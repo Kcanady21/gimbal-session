@@ -128,12 +128,7 @@ fn session_info(conn: &Connection, path: &OwnedObjectPath) -> Result<SessionInfo
     };
     Ok(SessionInfo {
         id: get("Id")?,
-        uid: user_uid(
-            values
-                .get("User")
-                .cloned()
-                .ok_or("session has no User")?,
-        )?,
+        uid: user_uid(values.get("User").cloned().ok_or("session has no User")?)?,
         kind: get("Type")?,
         class: get("Class")?,
         state: get("State")?,
@@ -169,7 +164,8 @@ mod tests {
     use zbus::Structure;
 
     fn user_variant(uid: u32, path: &str) -> OwnedVariant {
-        let structure = Structure::from((uid, OwnedObjectPath::try_from(path).expect("object path")));
+        let structure =
+            Structure::from((uid, OwnedObjectPath::try_from(path).expect("object path")));
         OwnedVariant::try_from(structure).expect("owned user value")
     }
 

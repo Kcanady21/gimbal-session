@@ -118,10 +118,7 @@ impl Config {
             if let Ok(meta) = std::fs::metadata(path)
                 && meta.len() > 1024 * 1024
             {
-                warnings.push(format!(
-                    "ignoring {}: larger than 1 MiB",
-                    path.display()
-                ));
+                warnings.push(format!("ignoring {}: larger than 1 MiB", path.display()));
                 continue;
             }
             match std::fs::read_to_string(path) {

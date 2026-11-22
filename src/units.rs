@@ -81,7 +81,10 @@ impl Manager {
         method: &str,
         body: &(impl zbus::export::serde::Serialize + zbus::DynamicType),
     ) -> zbus::Result<zbus::Message> {
-        block_on(self.connection.call_method(Some(SYSTEMD), path, Some(iface), method, body))
+        block_on(
+            self.connection
+                .call_method(Some(SYSTEMD), path, Some(iface), method, body),
+        )
     }
 
     /// Subscribe to `JobRemoved` *before* the caller issues the unit method.
@@ -122,7 +125,10 @@ impl Manager {
         let (outcome, source) = match wait_job(stream, job, Duration::from_secs(20)) {
             Ok(result) if result == "done" => {
                 // Backstop: the signal says done, but confirm the unit state.
-                (self.wait_for(name, wanted, Duration::from_secs(2)), "signal")
+                (
+                    self.wait_for(name, wanted, Duration::from_secs(2)),
+                    "signal",
+                )
             }
             Ok(result) => (
                 Err(format!("{action} {name}: job result {result}")),
@@ -164,7 +170,13 @@ impl Manager {
             Err(err) if is_no_such_unit(&err) => return Ok(()),
             Err(err) => return Err(format!("StopUnit {name}: {err}")),
         };
-        self.finish_job(&mut stream, "StopUnit", name, job.as_str(), &["inactive", "failed"])
+        self.finish_job(
+            &mut stream,
+            "StopUnit",
+            name,
+            job.as_str(),
+            &["inactive", "failed"],
+        )
     }
 
     /// Start a transient service and wait until its payload was exec'd.
@@ -316,8 +328,8 @@ impl Manager {
             .body()
             .deserialize()
             .map_err(|e| format!("Manager.Environment reply: {e}"))?;
-        let list: Vec<String> = Vec::<String>::try_from(value)
-            .map_err(|e| format!("Manager.Environment type: {e}"))?;
+        let list: Vec<String> =
+            Vec::<String>::try_from(value).map_err(|e| format!("Manager.Environment type: {e}"))?;
         let mut map = BTreeMap::new();
         for item in list {
             if let Some((name, value)) = item.split_once('=') {
@@ -397,7 +409,16 @@ impl Manager {
                 "/org/freedesktop/Notifications",
                 Some("org.freedesktop.Notifications"),
                 "Notify",
-                &("gimbal-session", 0u32, "", summary, body, actions, hints, 5000i32),
+                &(
+                    "gimbal-session",
+                    0u32,
+                    "",
+                    summary,
+                    body,
+                    actions,
+                    hints,
+                    5000i32,
+                ),
             ));
             match result {
                 Ok(_) => return,
@@ -489,8 +510,8 @@ fn job_removed(message: &zbus::Message, job: &str) -> Option<Result<String, Stri
 /// unit properties: Unexpected message contents` (canary run 2). The fields
 /// left out are the ones we never set: timeouts, nice and oom all at default.
 pub fn exec_start(program: &Path, args: &[String]) -> Result<Variant<'static>, String> {
-    let signature = Signature::from_bytes(b"(sasb)")
-        .map_err(|e| format!("ExecStart signature: {e}"))?;
+    let signature =
+        Signature::from_bytes(b"(sasb)").map_err(|e| format!("ExecStart signature: {e}"))?;
     let mut array = Array::new(&signature);
     let argv: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
@@ -567,15 +588,15 @@ mod tests {
 
     #[test]
     fn main_pid_is_read_from_the_service_interface() {
-        assert_eq!(main_pid_interface("gimbal-mango.service").unwrap(), SERVICE_IFACE);
+        assert_eq!(
+            main_pid_interface("gimbal-mango.service").unwrap(),
+            SERVICE_IFACE
+        );
         assert!(main_pid_interface("gimbal-session.target").is_err());
     }
 
     #[test]
     fn watcher_unit_name_is_per_start() {
-        assert_eq!(
-            watcher_unit(4242),
-            "gimbal-session-bindpid-4242.service"
-        );
+        assert_eq!(watcher_unit(4242), "gimbal-session-bindpid-4242.service");
     }
 }

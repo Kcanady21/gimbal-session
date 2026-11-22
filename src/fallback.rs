@@ -188,11 +188,7 @@ fn write(path: &Path, state: &State) -> io::Result<()> {
     crate::env::write_atomic(path, serialize(state).as_bytes())
 }
 
-pub fn record_failure(
-    path: &Path,
-    reason: &str,
-    identity: Option<FileIdentity>,
-) -> io::Result<()> {
+pub fn record_failure(path: &Path, reason: &str, identity: Option<FileIdentity>) -> io::Result<()> {
     let mut state = read(path);
     state.count = state.count.saturating_add(1);
     state.last_identity = identity;
@@ -300,11 +296,7 @@ mod tests {
     #[test]
     fn state_base_ignores_relative_paths() {
         assert_eq!(
-            state_base(
-                Some("/x".into()),
-                Some("/h".into()),
-                Some("/r".into())
-            ),
+            state_base(Some("/x".into()), Some("/h".into()), Some("/r".into())),
             Some("/x".into())
         );
         assert_eq!(

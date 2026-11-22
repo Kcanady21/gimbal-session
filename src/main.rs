@@ -8,8 +8,8 @@ mod config;
 mod env;
 mod fallback;
 mod fdpass;
-mod logind;
 mod logging;
+mod logind;
 mod process;
 mod selftest;
 mod units;
@@ -301,12 +301,8 @@ fn start_watcher(manager: &units::Manager, start_pid: i32) -> Result<String, Str
             environment.push((name.to_string(), value));
         }
     }
-    let props = units::base_service_properties(
-        "gimbal-session bindpid watcher",
-        exec,
-        &environment,
-        None,
-    );
+    let props =
+        units::base_service_properties("gimbal-session bindpid watcher", exec, &environment, None);
     let unit = units::watcher_unit(start_pid);
     manager.start_transient(&unit, props)?;
     Ok(unit)
@@ -319,17 +315,12 @@ fn start_failed(cfg: &Config, reason: &str) -> ExitCode {
         logging::warn(&format!("teardown after failed start: {err}"));
     }
     let marker = fallback::state_path();
-    if let Err(err) = fallback::record_failure(
-        &marker,
-        &reason,
-        FileIdentity::of(&cfg.compositor_path),
-    ) {
+    if let Err(err) =
+        fallback::record_failure(&marker, &reason, FileIdentity::of(&cfg.compositor_path))
+    {
         logging::warn(&format!("cannot update fallback marker: {err}"));
     }
-    logging::warn(&format!(
-        "falling back to {}",
-        cfg.fallback_path.display()
-    ));
+    logging::warn(&format!("falling back to {}", cfg.fallback_path.display()));
     fallback::exec_fallback(&cfg.fallback_path);
 }
 
@@ -482,13 +473,7 @@ impl Prepared {
                 let revents = fds[index].revents();
                 if revents.contains(PollFlags::IN) {
                     attempts += 1;
-                    match accept_finalize(
-                        &self.listener,
-                        main_pid,
-                        uid,
-                        &self_exe,
-                        &allow,
-                    ) {
+                    match accept_finalize(&self.listener, main_pid, uid, &self_exe, &allow) {
                         Ok(vars) => finalized = Some(vars),
                         Err(err) => {
                             logging::warn(&format!("rejected finalize: {err}"));
@@ -499,7 +484,10 @@ impl Prepared {
                     }
                 }
             }
-            if fds[pid_index].revents().intersects(PollFlags::IN | PollFlags::HUP) {
+            if fds[pid_index]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::HUP)
+            {
                 return Err("Mango exited before readiness completed".into());
             }
         }
@@ -559,8 +547,8 @@ pub(crate) fn accept_finalize(
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("accepted socket: {e}"))?;
 
-    let cred = rustix::net::sockopt::socket_peercred(&stream)
-        .map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    let cred =
+        rustix::net::sockopt::socket_peercred(&stream).map_err(|e| format!("SO_PEERCRED: {e}"))?;
     if cred.uid != expected_uid {
         return Err("peer uid does not match".into());
     }
@@ -809,8 +797,7 @@ fn acquire_lock() -> Result<std::fs::File, String> {
 pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     // Teardown can run before any start created the directory (the selftest
     // calls it ahead of its first start) and the lock lives inside it.
-    env::prepare_session_dir(&env::session_dir())
-        .map_err(|e| format!("session directory: {e}"))?;
+    env::prepare_session_dir(&env::session_dir()).map_err(|e| format!("session directory: {e}"))?;
     let _lock = acquire_lock()?;
     let manager = match units::Manager::connect() {
         Ok(manager) => manager,
