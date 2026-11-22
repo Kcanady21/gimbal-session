@@ -17,4 +17,15 @@ PropagatesStopTo=graphical-session.target
 # target starts in the same transaction as this target, which is only started
 # after Mango's readiness byte and the finalize handshake. A failure there does
 # not fail this target (Wants=, not Requires=).
+#
+# Before= is load-bearing, not cosmetic. A target implicitly gains After= on
+# everything it Wants= (target_add_default_dependencies()). Without this line
+# this target would be After the autostart target, which is After its generated
+# app-*@autostart.service units, which are After graphical-session.target,
+# which this target is Before: a cycle. systemd breaks it by dropping the
+# autostart target's job, so the target stays inactive and the stubs never run.
+# An explicit Before= makes unit_add_default_target_dependency() skip the
+# implicit After=, and gives the order the brief asks for: this target, then
+# graphical-session.target, then the autostart units.
 Wants=xdg-desktop-autostart.target
+Before=xdg-desktop-autostart.target
