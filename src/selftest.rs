@@ -129,7 +129,6 @@ fn cleanup() {
         eprintln!("gimbal-session: selftest cleanup: {err}");
     }
     let _ = std::fs::remove_file(env::socket_path());
-    let _ = std::fs::remove_file(env::ready_fifo_path());
     std::thread::sleep(Duration::from_millis(100));
 }
 

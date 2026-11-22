@@ -33,10 +33,6 @@ pub fn socket_path() -> PathBuf {
     session_dir().join("finalize.sock")
 }
 
-pub fn ready_fifo_path() -> PathBuf {
-    session_dir().join("ready.fifo")
-}
-
 pub fn lock_path() -> PathBuf {
     session_dir().join("teardown.lock")
 }

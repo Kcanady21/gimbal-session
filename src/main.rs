@@ -1,14 +1,13 @@
 //! gimbal-session: the session manager for Mango.
 //!
-//! S1 implements start, stop, status, the internal finalize/watch/exec-fd3
-//! helpers, and selftest. S2 adds `app`; `check-update` is S3.
+//! S1 implements start, stop, status, the internal finalize/watch helpers,
+//! and selftest. S2 adds `app`; `check-update` is S3.
 
 mod app;
 mod compositor;
 mod config;
 mod env;
 mod fallback;
-mod fdpass;
 mod logging;
 mod logind;
 mod process;
@@ -56,7 +55,6 @@ fn main() -> ExitCode {
             Ok(pid) if pid > 0 => cmd_watch(pid),
             _ => usage("watch needs a positive PID"),
         },
-        Some("exec-fd3") if args.len() >= 3 => ExitCode::from(mango::exec_fd3(&args[1..])),
         Some("app") => app::run(&args[1..]),
         Some("check-update") => not_implemented("check-update", "S3"),
         Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
@@ -72,7 +70,7 @@ fn print_usage() {
     eprintln!(
         "usage: gimbal-session start | stop | status | selftest\n\
          app [--name <id>] [--background] -- <cmd> [args...]\n\
-         internal: finalize | watch <pid> | exec-fd3 <fifo> <program> [args...]"
+         internal: finalize | watch <pid>"
     );
 }
 
@@ -227,7 +225,7 @@ fn cmd_start() -> ExitCode {
         return start_failed(&cfg, &format!("{PRE_TARGET} failed to start: {err}"));
     }
 
-    // 6. Mango as a transient service, with a readiness FIFO for `-r`.
+    // 6. Mango as a transient service, with the readiness pipe at fd 3 for `-r`.
     let session = match Prepared::new(&cfg) {
         Ok(session) => session,
         Err(err) => return start_failed(&cfg, &format!("cannot prepare readiness: {err}")),
@@ -376,9 +374,8 @@ pub(crate) fn import_environment(
     Ok(record)
 }
 
-/// Mango's readiness FIFO and finalize socket, created before the unit starts.
+/// Mango's readiness pipe and finalize socket, created before the unit starts.
 struct Prepared {
-    fifo: std::path::PathBuf,
     ready: OwnedFd,
     listener: UnixListener,
 }
@@ -387,9 +384,12 @@ impl Prepared {
     fn new(cfg: &Config) -> Result<Self, String> {
         let dir = env::session_dir();
         env::prepare_session_dir(&dir).map_err(|e| format!("session directory: {e}"))?;
-        let fifo = env::ready_fifo_path();
-        mango::create_ready_fifo(&fifo).map_err(|e| format!("FIFO: {e}"))?;
-        let ready = mango::open_ready_fifo(&fifo).map_err(|e| format!("FIFO read end: {e}"))?;
+        // The write end goes to Mango through ExtraFileDescriptors; systemd
+        // places it at fd 3, which is what `-r 3` expects. The read end stays
+        // here. This replaces S1's FIFO + exec-fd3 shim: the canary probe
+        // showed ExtraFileDescriptors sets none of the LISTEN_* variables.
+        let (ready, ready_write) =
+            rustix::pipe::pipe().map_err(|e| format!("readiness pipe: {e}"))?;
 
         let socket = env::socket_path();
         let _ = std::fs::remove_file(&socket);
@@ -402,13 +402,9 @@ impl Prepared {
             .map_err(|e| format!("finalize socket: {e}"))?;
 
         let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
-        let props = mango::unit_properties(&fifo, &cfg.compositor_path)?;
+        let props = mango::unit_properties(ready_write, &cfg.compositor_path)?;
         manager.start_transient(MANGO_UNIT, props)?;
-        Ok(Self {
-            fifo,
-            ready,
-            listener,
-        })
+        Ok(Self { ready, listener })
     }
 
     fn wait_for_ready(
@@ -512,7 +508,6 @@ impl Prepared {
 
         // Readiness is complete; the socket must not accept anything else.
         let _ = std::fs::remove_file(env::socket_path());
-        let _ = std::fs::remove_file(&self.fifo);
         Ok(finalized.unwrap_or_default())
     }
 }
@@ -520,7 +515,6 @@ impl Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(env::socket_path());
-        let _ = std::fs::remove_file(&self.fifo);
     }
 }
 
@@ -914,7 +908,6 @@ fn remove_runtime_files(remove_record: bool) {
     }
     let _ = std::fs::remove_file(env::start_pid_path());
     let _ = std::fs::remove_file(env::socket_path());
-    let _ = std::fs::remove_file(env::ready_fifo_path());
 }
 
 fn stop_app_scopes_hook(manager: &units::Manager) {

@@ -4,16 +4,11 @@
 //! A later compositor change rewrites only this file.
 
 use std::ffi::OsStr;
-use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use rustix::fs::{Mode, OFlags};
 use zbus::Variant;
 
-use crate::fdpass;
 use crate::units;
 
 /// Absolute path of the installed binary. Overridable only at build time, so
@@ -71,33 +66,34 @@ pub fn unit_environment() -> Vec<(String, String)> {
     out
 }
 
-/// Argv for the transient unit's `ExecStart=`: our `exec-fd3` shim, the FIFO,
-/// then Mango's own argv (`-r 3 -s <constant>`).
-pub fn argv(fifo: &Path, compositor: &Path) -> Vec<String> {
-    vec![
-        "exec-fd3".into(),
-        fifo.to_string_lossy().into_owned(),
-        compositor.to_string_lossy().into_owned(),
-        "-r".into(),
-        "3".into(),
-        "-s".into(),
-        finalize_command(),
-    ]
-}
-
+/// Transient-unit properties for Mango.
+///
+/// Mango's own argv is `-r 3 -s <constant>`. `readiness` is the write end of
+/// the readiness pipe; `ExtraFileDescriptors` hands it to the service, where
+/// systemd places it at fd 3. S1's `exec-fd3` shim and FIFO are gone: the
+/// canary probe showed `ExtraFileDescriptors` sets none of the `LISTEN_*`
+/// variables, so there is nothing for the shim to hide from Mango or its
+/// children.
 pub fn unit_properties(
-    fifo: &Path,
+    readiness: OwnedFd,
     compositor: &Path,
 ) -> Result<Vec<(String, Variant<'static>)>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let args = argv(fifo, compositor);
-    let exec = units::exec_start(&exe, &args)?;
+    let args = vec![
+        "-r".to_string(),
+        "3".to_string(),
+        "-s".to_string(),
+        finalize_command(),
+    ];
+    let exec = units::exec_start(compositor, &args)?;
     let mut props = units::base_service_properties(
         "Mango (gimbal-session)",
         exec,
         &unit_environment(),
         Some("session-graphical.slice"),
     );
+    let fds: Vec<(zbus::Fd<'static>, String)> =
+        vec![(zbus::Fd::from(readiness), "readiness".to_string())];
+    props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
     // oomd prefers to kill other cgroups before the compositor. The check only
     // applies when the cgroup owner matches the monitored ancestor's owner,
     // which Mango (a user unit) satisfies.
@@ -106,51 +102,6 @@ pub fn unit_properties(
         Variant::from("avoid".to_string()),
     ));
     Ok(props)
-}
-
-/// The internal `exec-fd3` shim. Opens the readiness FIFO for writing (which
-/// blocks until `start` has the read end), puts it at fd 3, and replaces this
-/// process with Mango so Mango stays the unit's main process.
-pub fn exec_fd3(args: &[String]) -> u8 {
-    let [fifo, program, rest @ ..] = args else {
-        eprintln!("gimbal-session: error: exec-fd3 needs a FIFO and a program");
-        return 2;
-    };
-    let fd = match rustix::fs::open(
-        fifo.as_str(),
-        OFlags::WRONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(err) => {
-            eprintln!("gimbal-session: error: cannot open readiness FIFO: {err}");
-            return 1;
-        }
-    };
-    if let Err(err) = fdpass::move_to_fd3(fd) {
-        eprintln!("gimbal-session: error: cannot move readiness FIFO to fd 3: {err}");
-        return 1;
-    }
-    let err = Command::new(program).args(rest).exec();
-    eprintln!("gimbal-session: error: cannot exec compositor: {err}");
-    1
-}
-
-/// Create a fresh readiness FIFO with mode 0600.
-pub fn create_ready_fifo(path: &Path) -> io::Result<()> {
-    let _ = std::fs::remove_file(path);
-    rustix::fs::mkfifoat(rustix::fs::CWD, path, Mode::from_bits_truncate(0o600))?;
-    Ok(())
-}
-
-/// Open the read end without blocking on a writer.
-pub fn open_ready_fifo(path: &Path) -> io::Result<OwnedFd> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok(fd)
 }
 
 /// Resolve the path Mango's binary should be executed from, for diagnostics.
