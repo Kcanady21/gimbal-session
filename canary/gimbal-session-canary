@@ -13,7 +13,10 @@
 # Everything it does as root is limited to:
 #   - /var/lib/machines/gimbal-canary-* (the snapshot)
 #   - a temporary ACL on the 11:00.0 render node
-#   - /tmp/gimbal-s1-canary/
+#   - /run/gimbal-session-canary/ (root-private state: log, ACL record,
+#     selftest captures, and the copies of the inputs read as kyle)
+#   - /tmp/gimbal-s1-canary/<stamp>/ (results; the directory is chowned to
+#     kyle and every file in it is written as kyle, never by root)
 #   - the systemd-nspawn machine registration for gimbal-canary-*
 
 set -euo pipefail
@@ -28,13 +31,17 @@ export PATH LC_ALL LANG HOME
 readonly KYLE_USER="kyle"
 readonly PREFIX="gimbal-canary-"
 readonly MACHINES_DIR="/var/lib/machines"
+readonly STATE_DIR="/run/gimbal-session-canary"
 readonly RESULTS_ROOT="/tmp/gimbal-s1-canary"
+readonly INPUT_BIN="$STATE_DIR/gimbal-session"
+readonly INPUT_UNITS="$STATE_DIR/units"
+readonly LOG_FILE="$STATE_DIR/canary.log"
+readonly ACL_FILE="$STATE_DIR/acl-uid"
 readonly RENDER_BY_PATH="/dev/dri/by-path/pci-0000:11:00.0-render"
 readonly MAX_BINARY_SIZE=$((64 * 1024 * 1024))
 readonly MAX_UNIT_SIZE=$((64 * 1024))
 readonly MAX_RESULT_SIZE=$((8 * 1024 * 1024))
 readonly TIME_LIMIT=600
-readonly ACL_FILE="$RESULTS_ROOT/acl-uid"
 
 STAMP=""
 SNAP=""
@@ -42,13 +49,10 @@ MACHINE=""
 NSPAWN_PID=""
 LEADER_PID=""
 ACL_UID=""
-STAGING=""
 RESULTS=""
-LOG_FILE="/dev/null"
+GS_UID=""
 WATCHDOG_PID=""
 KYLE_HOME=""
-BIN=""
-UNITS=""
 FINISHED=0
 
 # --- logging ---------------------------------------------------------------
@@ -57,9 +61,7 @@ log() {
     local line
     line="$(date -u +%Y-%m-%dT%H:%M:%SZ) $*"
     printf '%s\n' "$line"
-    if [ -n "$LOG_FILE" ]; then
-        printf '%s\n' "$line" >> "$LOG_FILE"
-    fi
+    printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 die() {
@@ -98,14 +100,6 @@ kyle_home() {
     printf '%s\n' "$home"
 }
 
-is_regular_file() {
-    local path=$1 limit=$2
-    [ -f "$path" ] || return 1
-    [ ! -L "$path" ] || return 1
-    [ "$(stat -c %s "$path")" -le "$limit" ] || return 1
-    return 0
-}
-
 safe_snapshot_path() {
     case "$1" in
         "$MACHINES_DIR/$PREFIX"*) return 0 ;;
@@ -113,26 +107,85 @@ safe_snapshot_path() {
     esac
 }
 
-safe_staging_path() {
-    case "$1" in
-        "$RESULTS_ROOT/.staging-$PREFIX"*) return 0 ;;
-        *) return 1 ;;
-    esac
+# Root-private state. Nothing another user (or the container) can steer lives
+# here, because only root can create or replace entries in this directory.
+init_state() {
+    if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+        [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] ||
+            die "$STATE_DIR is not a real directory"
+        [ "$(stat -c %u:%a "$STATE_DIR")" = "0:700" ] ||
+            die "$STATE_DIR must be root-owned mode 0700"
+    else
+        install -d -m 0700 -o root -g root "$STATE_DIR" ||
+            die "cannot create $STATE_DIR"
+    fi
+    [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] ||
+        die "$STATE_DIR is not a real directory"
+    [ "$(stat -c %u:%a "$STATE_DIR")" = "0:700" ] ||
+        die "$STATE_DIR must be root-owned mode 0700"
+    : > "$LOG_FILE"
+    chmod 0600 "$LOG_FILE"
+}
+
+# The results directory is created fresh by root inside a root-owned parent,
+# then chowned to kyle. Root never writes a file into it; copy_as_kyle does.
+prepare_results() {
+    if [ -e "$RESULTS_ROOT" ] || [ -L "$RESULTS_ROOT" ]; then
+        [ -d "$RESULTS_ROOT" ] && [ ! -L "$RESULTS_ROOT" ] ||
+            die "$RESULTS_ROOT is not a real directory"
+        chown root:root "$RESULTS_ROOT"
+        chmod 0755 "$RESULTS_ROOT"
+    else
+        install -d -m 0755 -o root -g root "$RESULTS_ROOT" ||
+            die "cannot create $RESULTS_ROOT"
+    fi
+    [ "$(stat -c %u:%a "$RESULTS_ROOT")" = "0:755" ] ||
+        die "$RESULTS_ROOT must be root-owned mode 0755"
+
+    STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+    RESULTS="$RESULTS_ROOT/$STAMP"
+    [ ! -e "$RESULTS" ] && [ ! -L "$RESULTS" ] ||
+        die "results path already exists: $RESULTS"
+    mkdir -m 0700 -- "$RESULTS" || die "cannot create $RESULTS"
+    chown "$KYLE_USER:$KYLE_USER" "$RESULTS"
+    log "results will be in $RESULTS (written only as $KYLE_USER)"
+}
+
+# Read `$src` as kyle and feed it to kyle's tee. The destination is inside a
+# kyle-owned directory, so a symlink there can only reach kyle's own files.
+copy_as_kyle() {
+    local src=$1 dest=$2
+    setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        tee -- "$dest" > /dev/null < "$src"
 }
 
 # --- status ----------------------------------------------------------------
 
 machine_names() {
-    machinectl list --no-legend --no-pager 2>/dev/null |
+    timeout --kill-after=5 15 machinectl list --no-legend --no-pager 2>/dev/null |
         awk -v p="$PREFIX" 'index($1, p) == 1 { print $1 }'
 }
 
+# Do not parse `btrfs subvolume list` paths: they are relative to the
+# top-level subvolume, and `/` is `subvol=/@` on this host.
 snapshot_paths() {
-    btrfs subvolume list / 2>/dev/null |
-        awk -v p="$MACHINES_DIR/$PREFIX" '{ if (index($NF, p) == 1) print "/" $NF }'
+    find "$MACHINES_DIR" -mindepth 1 -maxdepth 1 -name "${PREFIX}*" 2>/dev/null
+}
+
+snapshot_present() {
+    local path
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        [ ! -L "$path" ] || continue
+        if timeout --kill-after=5 15 btrfs subvolume show "$path" > /dev/null 2>&1; then
+            return 0
+        fi
+    done < <(snapshot_paths)
+    return 1
 }
 
 show_status() {
+    require_root
     local found=0 name path
     while IFS= read -r name; do
         [ -n "$name" ] || continue
@@ -141,8 +194,11 @@ show_status() {
     done < <(machine_names)
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        found=1
-        printf 'snapshot: %s\n' "$path"
+        [ ! -L "$path" ] || continue
+        if timeout --kill-after=5 15 btrfs subvolume show "$path" > /dev/null 2>&1; then
+            found=1
+            printf 'snapshot: %s\n' "$path"
+        fi
     done < <(snapshot_paths)
     if [ -d "$RESULTS_ROOT" ]; then
         while IFS= read -r path; do
@@ -156,41 +212,85 @@ show_status() {
 
 # --- cleanup ---------------------------------------------------------------
 
-delete_snapshot() {
-    local snap=$1 sub
-    safe_snapshot_path "$snap" || die "refusing to delete non-canary path: $snap"
-    if ! btrfs subvolume show "$snap" > /dev/null 2>&1; then
+remove_acl() {
+    local uid=""
+    if [ -n "$ACL_UID" ]; then
+        uid="$ACL_UID"
+    elif [ -f "$ACL_FILE" ] && [ ! -L "$ACL_FILE" ]; then
+        uid="$(cat "$ACL_FILE" 2>/dev/null || true)"
+    fi
+    case "$uid" in
+        '' | *[!0-9]*) return 0 ;;
+    esac
+    if [ "$uid" -le 0 ] || [ "$uid" -gt 4294967294 ]; then
+        log "ignoring implausible ACL uid in $ACL_FILE"
+        rm -f -- "$ACL_FILE"
         return 0
     fi
-    log "deleting nested subvolumes under $snap"
-    while IFS= read -r sub; do
-        [ -n "$sub" ] || continue
-        btrfs subvolume delete "/$sub" >> "$LOG_FILE" 2>&1 || true
-    done < <(btrfs subvolume list -o "$snap" 2>/dev/null | awk '{ print $NF }' | sort -r)
-    log "deleting snapshot $snap"
-    btrfs subvolume delete "$snap" >> "$LOG_FILE" 2>&1 || die "cannot delete $snap"
+    if [ -e "$RENDER_BY_PATH" ]; then
+        setfacl -x "u:$uid" "$RENDER_BY_PATH" 2>/dev/null || true
+        log "removed render node ACL for uid $uid"
+    fi
+    rm -f -- "$ACL_FILE"
+}
+
+delete_snapshot() {
+    local snap=$1
+    if [ -L "$snap" ]; then
+        log "refusing to follow a symlink while deleting: $snap"
+        return 1
+    fi
+    safe_snapshot_path "$snap" || {
+        log "refusing to delete non-canary path: $snap"
+        return 1
+    }
+    if ! timeout --kill-after=5 15 btrfs subvolume show "$snap" > /dev/null 2>&1; then
+        log "not a subvolume (already gone): $snap"
+        return 0
+    fi
+    log "deleting snapshot $snap (recursive)"
+    if ! timeout --kill-after=10 300 btrfs subvolume delete -R "$snap" >> "$LOG_FILE" 2>&1; then
+        log "ERROR: cannot delete $snap"
+        return 1
+    fi
+    return 0
 }
 
 stop_machine() {
     local name=$1 leader
     case "$name" in
         "$PREFIX"*) ;;
-        *) die "refusing to stop non-canary machine: $name" ;;
+        *)
+            log "refusing to stop non-canary machine: $name"
+            return 1
+            ;;
     esac
-    if ! machinectl list --no-legend --no-pager 2>/dev/null | awk '{ print $1 }' | grep -qx "$name"; then
+    if ! machine_names | grep -qx "$name"; then
         return 0
     fi
     log "terminating machine $name"
-    machinectl terminate "$name" >> "$LOG_FILE" 2>&1 || true
-    leader="$(machinectl show "$name" --property=Leader --value 2>/dev/null || true)"
-    if [ -n "$leader" ] && [ "$leader" != "0" ] && kill -0 "$leader" 2>/dev/null; then
-        log "machine $name still running as PID $leader; sending SIGTERM"
-        kill -TERM "$leader" 2>/dev/null || true
-        sleep 2
-        if kill -0 "$leader" 2>/dev/null; then
-            log "machine $name still running; sending SIGKILL to PID $leader"
-            kill -KILL "$leader" 2>/dev/null || true
+    timeout --kill-after=10 60 machinectl terminate "$name" >> "$LOG_FILE" 2>&1 || true
+    leader="$(timeout --kill-after=5 15 machinectl show "$name" --property=Leader --value 2>/dev/null || true)"
+    if [ -z "$leader" ] || [ "$leader" = "0" ]; then
+        return 0
+    fi
+    # SIGTERM to the container's PID 1 does nothing useful; wait for the
+    # leader to go, then SIGKILL it by PID if it is still there.
+    for _ in $(seq 1 10); do
+        if ! kill -0 "$leader" 2>/dev/null; then
+            return 0
         fi
+        sleep 1
+    done
+    log "machine $name still running as PID $leader; sending SIGKILL"
+    kill -KILL "$leader" 2>/dev/null || true
+    return 0
+}
+
+copy_log_to_results() {
+    if [ -f "$LOG_FILE" ] && [ -d "$RESULTS" ]; then
+        setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            tee -- "$RESULTS/canary.log" > /dev/null < "$LOG_FILE" || true
     fi
 }
 
@@ -199,7 +299,9 @@ cleanup_all() {
         return 0
     fi
     FINISHED=1
-    trap - EXIT INT TERM HUP
+    # Ignore further signals for the duration: a second Ctrl+C or a late
+    # watchdog must not kill the script halfway through deleting the snapshot.
+    trap '' INT TERM HUP
 
     if [ -n "$WATCHDOG_PID" ] && kill -0 "$WATCHDOG_PID" 2>/dev/null; then
         kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
@@ -219,99 +321,109 @@ cleanup_all() {
             kill -KILL "$NSPAWN_PID" 2>/dev/null || true
         fi
     fi
-    if [ -n "$ACL_UID" ] && [ -e "$RENDER_BY_PATH" ]; then
-        setfacl -x "u:$ACL_UID" "$RENDER_BY_PATH" 2>/dev/null || true
-        rm -f -- "$ACL_FILE"
-    elif [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
-        ACL_UID="$(cat "$ACL_FILE" 2>/dev/null || true)"
-        if [ -n "$ACL_UID" ]; then
-            setfacl -x "u:$ACL_UID" "$RENDER_BY_PATH" 2>/dev/null || true
-        fi
-        rm -f -- "$ACL_FILE"
-    fi
+    remove_acl || true
     if [ -n "$SNAP" ]; then
         delete_snapshot "$SNAP" || true
     fi
-    if [ -z "$(machine_names)" ] && [ -z "$(snapshot_paths)" ]; then
+    if [ -z "$(machine_names)" ] && ! snapshot_present; then
         log "verified: no gimbal-canary machine or snapshot is left"
     else
         log "WARNING: a gimbal-canary machine or snapshot is still present"
     fi
-    if [ -n "$STAGING" ] && safe_staging_path "$STAGING"; then
-        if [ -n "$RESULTS" ] && [ -f "$STAGING/canary.log" ] &&
-            [ "$(stat -c %s "$STAGING/canary.log")" -le "$MAX_RESULT_SIZE" ]; then
-            install -m 0600 -o "$KYLE_USER" -g "$KYLE_USER" \
-                "$STAGING/canary.log" "$RESULTS/canary.log" 2>/dev/null || true
-        fi
-        rm -rf -- "$STAGING"
-        LOG_FILE=""
-    fi
+    copy_log_to_results
 }
 
 cleanup_command() {
     require_root
     take_lock
-    mkdir -p "$RESULTS_ROOT"
-    chmod 0755 "$RESULTS_ROOT"
-    LOG_FILE="$RESULTS_ROOT/cleanup.log"
+    init_state
     log "cleanup: starting"
-    if [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
-        local acl_uid
-        acl_uid="$(cat "$ACL_FILE" 2>/dev/null || true)"
-        if [ -n "$acl_uid" ]; then
-            setfacl -x "u:$acl_uid" "$RENDER_BY_PATH" 2>/dev/null || true
-            log "removed render node ACL for uid $acl_uid"
-        fi
-        rm -f -- "$ACL_FILE"
-    fi
+    remove_acl || true
     local name path
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        stop_machine "$name"
+        stop_machine "$name" || true
     done < <(machine_names)
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        delete_snapshot "$path"
+        delete_snapshot "$path" || true
     done < <(snapshot_paths)
-    while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        if safe_staging_path "$path"; then
-            rm -rf -- "$path"
-        fi
-    done < <(find "$RESULTS_ROOT" -mindepth 1 -maxdepth 1 -type d -name ".staging-${PREFIX}*" 2>/dev/null || true)
+    # Remove staging directories left by the pre-r1 script.
+    if [ -d "$RESULTS_ROOT" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+                "$RESULTS_ROOT"/.staging-"$PREFIX"*) rm -rf -- "$path" ;;
+            esac
+        done < <(find "$RESULTS_ROOT" -mindepth 1 -maxdepth 1 -type d \
+            -name ".staging-${PREFIX}*" 2>/dev/null || true)
+    fi
     log "cleanup: done"
-    if [ -z "$(machine_names)" ] && [ -z "$(snapshot_paths)" ]; then
+    if [ -z "$(machine_names)" ] && ! snapshot_present; then
         log "verified: no gimbal-canary machine or snapshot is left"
     else
         log "WARNING: a gimbal-canary machine or snapshot is still present"
         exit 1
     fi
+    if [ -d "$RESULTS_ROOT" ]; then
+        rm -rf -- "$RESULTS_ROOT/cleanup.log"
+        install -m 0644 -o root -g root "$LOG_FILE" "$RESULTS_ROOT/cleanup.log" ||
+            log "cannot write $RESULTS_ROOT/cleanup.log"
+    fi
 }
 
 # --- run -------------------------------------------------------------------
 
-check_inputs() {
+read_inputs() {
     KYLE_HOME="$(kyle_home)"
-    BIN="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/target/release/gimbal-session"
-    UNITS="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/units"
+    local src_bin src_units size name names
+    src_bin="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/target/release/gimbal-session"
+    src_units="$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/units"
 
-    is_regular_file "$BIN" "$MAX_BINARY_SIZE" || die "bad or missing binary: $BIN"
-    [ -x "$BIN" ] || die "binary is not executable: $BIN"
-    [ -d "$UNITS" ] || die "missing units directory: $UNITS"
+    rm -rf -- "$INPUT_BIN" "$INPUT_UNITS"
+    mkdir -m 0700 -- "$INPUT_UNITS"
 
-    local required
-    for required in gimbal-session-pre.target gimbal-session.target session-graphical.slice; do
-        is_regular_file "$UNITS/$required" "$MAX_UNIT_SIZE" ||
-            die "missing or unsafe unit file: $UNITS/$required"
+    if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        test -x "$src_bin"; then
+        die "bad or missing executable: $src_bin"
+    fi
+    if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        head -c "$((MAX_BINARY_SIZE + 1))" -- "$src_bin" > "$INPUT_BIN"; then
+        die "cannot read $src_bin as $KYLE_USER"
+    fi
+    size="$(stat -c %s "$INPUT_BIN")"
+    if [ "$size" -le 0 ] || [ "$size" -gt "$MAX_BINARY_SIZE" ]; then
+        die "bad binary size: $size"
+    fi
+    chmod 0700 "$INPUT_BIN"
+
+    if ! names="$(setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        find "$src_units" -maxdepth 1 -type f \
+        \( -name '*.target' -o -name '*.slice' \) -printf '%f\n')"; then
+        die "cannot list $src_units as $KYLE_USER"
+    fi
+    [ -n "$names" ] || die "no units found in $src_units"
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        if [[ ! "$name" =~ ^[a-z0-9@._-]+\.(target|slice)$ ]]; then
+            die "unsafe unit name: $name"
+        fi
+        if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            head -c "$((MAX_UNIT_SIZE + 1))" -- "$src_units/$name" \
+            > "$INPUT_UNITS/$name"; then
+            die "cannot read unit $name as $KYLE_USER"
+        fi
+        size="$(stat -c %s "$INPUT_UNITS/$name")"
+        if [ "$size" -le 0 ] || [ "$size" -gt "$MAX_UNIT_SIZE" ]; then
+            die "bad size for unit $name: $size"
+        fi
+        chmod 0600 "$INPUT_UNITS/$name"
+    done <<< "$names"
+
+    for name in gimbal-session-pre.target gimbal-session.target session-graphical.slice; do
+        [ -f "$INPUT_UNITS/$name" ] || die "missing required unit: $name"
     done
-    local file
-    for file in "$UNITS"/*; do
-        [ -e "$file" ] || continue
-        is_regular_file "$file" "$MAX_UNIT_SIZE" ||
-            die "refusing non-regular or oversized unit file: $file"
-    done
-    log "inputs: $BIN"
-    log "inputs: $UNITS"
+    log "inputs: copied the binary and $(printf '%s\n' "$names" | wc -l) unit(s) as $KYLE_USER"
 }
 
 take_lock() {
@@ -325,40 +437,31 @@ take_lock() {
     fi
 }
 
-create_dirs() {
-    STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+create_snapshot() {
     SNAP="$MACHINES_DIR/$PREFIX$STAMP"
     MACHINE="$PREFIX$STAMP"
-    RESULTS="$RESULTS_ROOT/$STAMP"
-    STAGING="$RESULTS_ROOT/.staging-$PREFIX$STAMP"
-
     safe_snapshot_path "$SNAP" || die "internal error: unsafe snapshot path"
     [ ! -e "$SNAP" ] || die "snapshot path already exists: $SNAP"
-    [ ! -e "$RESULTS" ] || die "results path already exists: $RESULTS"
-
-    mkdir -p "$MACHINES_DIR"
-    mkdir -p "$RESULTS_ROOT"
-    chmod 0755 "$RESULTS_ROOT"
-    mkdir -m 0777 "$STAGING"
-    mkdir -m 0700 "$RESULTS"
-    chown "$KYLE_USER:$KYLE_USER" "$RESULTS"
-    LOG_FILE="$STAGING/canary.log"
-    log "canary run $STAMP"
-    log "results will be copied to $RESULTS"
+    log "creating writable btrfs snapshot $SNAP"
+    timeout --kill-after=10 300 btrfs subvolume snapshot / "$SNAP" >> "$LOG_FILE" 2>&1 ||
+        die "btrfs snapshot failed"
 }
 
-create_snapshot() {
-    log "creating writable btrfs snapshot $SNAP"
-    btrfs subvolume snapshot / "$SNAP" >> "$LOG_FILE" 2>&1 ||
-        die "btrfs snapshot failed"
+scrub_path() {
+    local root=$1 path=$2
+    if [ -e "$root/$path" ] || [ -L "$root/$path" ]; then
+        rm -rf -- "${root:?}/$path"
+        log "scrubbed /$path"
+    else
+        log "not present: /$path"
+    fi
 }
 
 scrub_snapshot() {
     log "scrubbing secrets from the snapshot"
-    local root="$SNAP"
+    local root="$SNAP" shadow path
 
     # Passwords and group passwords: empty the files, keep their modes.
-    local shadow
     for shadow in etc/shadow etc/shadow- etc/gshadow etc/gshadow-; do
         if [ -f "$root/$shadow" ]; then
             : > "$root/$shadow"
@@ -366,11 +469,10 @@ scrub_snapshot() {
         fi
     done
 
-    # NetworkManager connection profiles can embed Wi-Fi and VPN secrets.
-    if [ -d "$root/etc/NetworkManager/system-connections" ]; then
-        find "$root/etc/NetworkManager/system-connections" -mindepth 1 -delete
-        log "scrubbed /etc/NetworkManager/system-connections"
-    fi
+    # NetworkManager connection profiles can embed Wi-Fi and VPN secrets, and
+    # its state holds `secret_key` and leases.
+    scrub_path "$root" etc/NetworkManager/system-connections
+    scrub_path "$root" var/lib/NetworkManager
 
     # SSH host keys.
     if [ -d "$root/etc/ssh" ]; then
@@ -400,7 +502,47 @@ scrub_snapshot() {
         log "scrubbed strongSwan/IPsec/WireGuard configuration"
     fi
 
-    # Credential stores.
+    # Credential stores and keys that exist on this host.
+    scrub_path "$root" var/lib/tailscale
+    scrub_path "$root" usr/share/ollama/.ollama
+    scrub_path "$root" etc/credstore
+    scrub_path "$root" etc/credstore.encrypted
+    scrub_path "$root" etc/openfortivpn
+    scrub_path "$root" etc/forticlient
+    scrub_path "$root" var/lib/forticlient
+    scrub_path "$root" opt/forticlient
+    scrub_path "$root" etc/openvpn
+    scrub_path "$root" var/lib/openvpn
+    scrub_path "$root" etc/gnome-remote-desktop
+    scrub_path "$root" var/lib/gnome-remote-desktop
+    scrub_path "$root" etc/ubuntu-advantage
+    scrub_path "$root" var/lib/ubuntu-advantage
+    scrub_path "$root" var/lib/docker/volumes
+    scrub_path "$root" var/lib/docker/swarm
+    scrub_path "$root" var/lib/containerd
+    scrub_path "$root" var/lib/lemonade
+    scrub_path "$root" var/lib/private
+    scrub_path "$root" var/lib/tpm
+    scrub_path "$root" var/lib/tpm2-tss
+    scrub_path "$root" etc/brlapi.key
+    scrub_path "$root" etc/cups/ssl
+    scrub_path "$root" etc/wpa_supplicant
+
+    # PPP secrets.
+    if [ -d "$root/etc/ppp" ]; then
+        find "$root/etc/ppp" -maxdepth 1 -name '*-secrets' -delete
+        log "scrubbed /etc/ppp/*-secrets"
+    fi
+
+    # Give the container its own machine id instead of the host's.
+    if [ -f "$root/etc/machine-id" ]; then
+        : > "$root/etc/machine-id"
+        log "truncated /etc/machine-id"
+    else
+        log "not present: /etc/machine-id"
+    fi
+
+    # Older credential stores.
     rm -rf -- "$root/var/lib/sss" "$root/var/lib/fprint" \
         "$root/var/lib/systemd/credentials" "$root/var/lib/bluetooth" \
         "$root/var/lib/samba/private"
@@ -410,12 +552,40 @@ scrub_snapshot() {
     # Anything else obvious that stores tokens.
     rm -f "$root/etc/apt/auth.conf" "$root/etc/apt/auth.conf.d"/* 2>/dev/null || true
 
+    scrub_private_keys "$root"
+
     # Report what was looked for but absent, so the log is complete.
-    local looked
-    for looked in etc/shadow etc/gshadow etc/NetworkManager etc/ssh etc/ssl/private \
-        etc/swanctl etc/wireguard var/lib/sss var/lib/fprint var/lib/bluetooth; do
-        [ -e "$root/$looked" ] || log "not present: /$looked"
+    for path in etc/shadow etc/gshadow etc/NetworkManager etc/ssh etc/ssl/private \
+        etc/swanctl etc/wireguard etc/tailscale etc/credstore etc/openvpn \
+        var/lib/sss var/lib/fprint var/lib/bluetooth var/lib/tailscale \
+        usr/share/ollama/.ollama; do
+        if [ ! -e "$root/$path" ]; then
+            log "not present: /$path"
+        fi
     done
+}
+
+# Delete every regular file under 1 MiB in the named trees that contains a
+# PEM private-key marker. GNU find rounds -size up, so -size -1M would only
+# match empty files; -1048576c is the exact byte limit asked for.
+scrub_private_keys() {
+    local root=$1 list="$STATE_DIR/private-keys.list" dir file count=0
+    : > "$list"
+    for dir in etc var/lib opt srv usr/local usr/share/ollama; do
+        if [ ! -d "$root/$dir" ]; then
+            log "not present: /$dir (private-key scan)"
+            continue
+        fi
+        find "$root/$dir" -type f -size -1048576c -print0 2>/dev/null |
+            xargs -0 --no-run-if-empty grep -lZ -e 'PRIVATE KEY-----' \
+                >> "$list" 2>/dev/null || true
+    done
+    while IFS= read -r -d '' file; do
+        log "scrubbed private key file: ${file#"$root"}"
+        rm -f -- "$file"
+        count=$((count + 1))
+    done < "$list"
+    log "generic private-key scan removed $count file(s)"
 }
 
 prepare_snapshot() {
@@ -426,6 +596,7 @@ prepare_snapshot() {
     useradd --root "$root" --create-home --shell /bin/bash gs >> "$LOG_FILE" 2>&1 || true
     gs_uid="$(awk -F: '$1 == "gs" { print $3 }' "$root/etc/passwd")"
     [ -n "$gs_uid" ] || die "could not create user gs in the snapshot"
+    GS_UID="$gs_uid"
     log "test user gs has uid $gs_uid"
 
     created="$root/var/lib/systemd/linger"
@@ -433,14 +604,14 @@ prepare_snapshot() {
     : > "$created/gs"
     chmod 0644 "$created/gs"
 
-    install -m 0755 -o root -g root "$BIN" "$root/usr/bin/gimbal-session"
+    # Install only from the root-private copies read as kyle.
+    install -m 0755 -o root -g root "$INPUT_BIN" "$root/usr/bin/gimbal-session"
 
     local unit dest
     dest="$root/usr/lib/systemd/user"
     mkdir -p "$dest"
-    for unit in "$UNITS"/*.target "$UNITS"/*.slice; do
+    for unit in "$INPUT_UNITS"/*.target "$INPUT_UNITS"/*.slice; do
         [ -e "$unit" ] || continue
-        is_regular_file "$unit" "$MAX_UNIT_SIZE" || die "unsafe unit: $unit"
         install -m 0644 -o root -g root "$unit" "$dest/"
         log "installed user unit $(basename "$unit")"
     done
@@ -456,9 +627,6 @@ prepare_snapshot() {
     mkdir -p "$root/home/gs/.config" "$root/home/gs/.local/state"
     chown -R "$gs_uid:$gs_uid" "$root/home/gs"
     chmod 0700 "$root/home/gs"
-
-    mkdir -p "$root/run/gimbal-selftest-results"
-    chmod 0777 "$root/run/gimbal-selftest-results"
 }
 
 install_selftest_files() {
@@ -509,11 +677,21 @@ STUB
 }
 
 mask_units() {
-    local root=$1 unit name
+    local root=$1
+    local unit name dir d
     local mask_dir="$root/etc/systemd/system"
     mkdir -p "$mask_dir"
 
-    # Fixed names that always make no sense in a container.
+    # Delete every host enablement symlink in the snapshot. They are copies of
+    # this host's /etc/systemd/system/*.wants and *.requires, and booting them
+    # is a denylist we can never keep up with. Vendor wants in /usr/lib stay.
+    for d in "$mask_dir"/*.wants "$mask_dir"/*.requires; do
+        [ -d "$d" ] || continue
+        find "$d" -mindepth 1 -maxdepth 1 -type l -delete
+    done
+
+    # Fixed names that always make no sense in a container, plus the host
+    # units r1 named.
     for unit in \
         greetd.service display-manager.service gdm.service gdm3.service \
         sddm.service lightdm.service ollama.service ollama.socket \
@@ -523,24 +701,36 @@ mask_units() {
         snapper-timers.timer snapper-cleanup.timer \
         apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
         man-db.timer motd-news.timer update-notifier-download.timer \
-        e2scrub_all.timer fstrim.timer systemd-oomd.service; do
+        e2scrub_all.timer fstrim.timer systemd-oomd.service \
+        tailscaled.service forticlient.service openvpn.service \
+        gimbal-firstboot.service gimbal-live-autologin.service \
+        seatd.service keyd.service cron.service anacron.service \
+        cups.service cups.socket cups.path cups-browsed.service \
+        avahi-daemon.service avahi-daemon.socket ModemManager.service \
+        kdump-tools.service qemu-kvm.service snapperd.service \
+        grub-btrfsd.service \
+        cloud-init.service cloud-init-local.service cloud-config.service \
+        cloud-final.service cloud-init.target; do
         ln -sfn /dev/null "$mask_dir/$unit"
     done
 
-    # Everything that looks like an AI stack or display manager by name.
-    local dir
+    # Everything that looks like an AI stack, display manager or the named
+    # vendor units by name.
     for dir in "$root/etc/systemd/system" "$root/usr/lib/systemd/system"; do
         [ -d "$dir" ] || continue
         while IFS= read -r unit; do
             name="$(basename "$unit")"
             case "$name" in
-                *ollama* | *docker* | *sunshine* | *comfy* | *llama* | *gdm* | *sddm* | *lightdm* | *greetd*)
+                *ollama* | *docker* | *sunshine* | *comfy* | *llama* | \
+                    *gdm* | *sddm* | *lightdm* | *greetd* | *cups* | \
+                    *avahi* | *cloud-init* | *tailscale* | *forticlient*)
                     ln -sfn /dev/null "$mask_dir/$name"
                     ;;
             esac
-        done < <(find "$dir" -maxdepth 1 -type f \( -name '*.service' -o -name '*.socket' -o -name '*.timer' \) 2>/dev/null)
+        done < <(find "$dir" -maxdepth 1 -type f \
+            \( -name '*.service' -o -name '*.socket' -o -name '*.timer' \) 2>/dev/null)
     done
-    log "masked greetd, display managers, AI stack, docker, snapper and update timers"
+    log "removed host enablement symlinks and masked the display, AI, VPN and update units"
 }
 
 boot_container() {
@@ -558,6 +748,7 @@ boot_container() {
     log "render node: $node"
 
     log "booting $MACHINE"
+    # No host directory is bound in: all output comes back through --pipe.
     systemd-nspawn -b -D "$SNAP" \
         --private-users=pick \
         --private-users-ownership=auto \
@@ -565,7 +756,6 @@ boot_container() {
         --machine="$MACHINE" \
         --bind="$node" \
         --property="DeviceAllow=$node rw" \
-        --bind="$STAGING:/run/gimbal-selftest-results" \
         >> "$LOG_FILE" 2>&1 &
     NSPAWN_PID=$!
     log "nspawn is PID $NSPAWN_PID"
@@ -574,7 +764,7 @@ boot_container() {
         if ! kill -0 "$NSPAWN_PID" 2>/dev/null; then
             die "nspawn exited during boot; see $LOG_FILE"
         fi
-        LEADER_PID="$(machinectl show "$MACHINE" --property=Leader --value 2>/dev/null || true)"
+        LEADER_PID="$(timeout --kill-after=5 15 machinectl show "$MACHINE" --property=Leader --value 2>/dev/null || true)"
         if [ -n "$LEADER_PID" ] && [ "$LEADER_PID" != "0" ]; then
             break
         fi
@@ -585,8 +775,8 @@ boot_container() {
 
     log "container leader is PID $LEADER_PID; waiting for systemd"
     for _ in $(seq 1 90); do
-        if systemd-run --machine="$MACHINE" --quiet --wait --collect -- /bin/true \
-            > /dev/null 2>&1; then
+        if timeout --kill-after=10 10 systemd-run --machine="$MACHINE" \
+            --quiet --wait --collect -- /bin/true > /dev/null 2>&1; then
             log "container systemd is up"
             return 0
         fi
@@ -596,13 +786,22 @@ boot_container() {
 }
 
 setup_render_acl() {
-    local node inside outside _count gs_uid host_uid
+    local node inside outside count host_uid
     node="$(readlink -f "$RENDER_BY_PATH")"
-    read -r inside outside _count < "/proc/$LEADER_PID/uid_map" ||
+    [ -n "$GS_UID" ] || die "the gs uid was not captured before boot"
+    read -r inside outside count < "/proc/$LEADER_PID/uid_map" ||
         die "cannot read the container's uid_map"
-    gs_uid="$(awk -F: '$1 == "gs" { print $3 }' "$SNAP/etc/passwd")"
-    host_uid=$((outside + gs_uid - inside))
-    log "container gs uid $gs_uid maps to host uid $host_uid"
+    if [ "$count" -le 0 ]; then
+        die "empty container uid_map"
+    fi
+    if [ "$GS_UID" -lt "$inside" ] || [ "$GS_UID" -ge "$((inside + count))" ]; then
+        die "gs uid $GS_UID is outside the container's uid_map"
+    fi
+    host_uid=$((outside + GS_UID - inside))
+    if [ "$host_uid" -lt "$outside" ] || [ "$host_uid" -ge "$((outside + count))" ]; then
+        die "host uid $host_uid is outside the container's uid_map"
+    fi
+    log "container gs uid $GS_UID maps to host uid $host_uid"
     setfacl -m "u:$host_uid:rw" "$node" || die "cannot set the render node ACL"
     ACL_UID="$host_uid"
     printf '%s\n' "$host_uid" > "$ACL_FILE"
@@ -610,45 +809,70 @@ setup_render_acl() {
     log "granted a temporary ACL on $node to uid $host_uid"
 }
 
+# Run one command inside the container, cap its stdout, and record its exit
+# code. `systemd-run --pipe` is the only result path now that no directory is
+# bound in; /run and /tmp are tmpfs, so the cap is a memory limit too.
+capture_pipe() {
+    local label=$1 limit=$2 rc=0
+    shift 2
+    timeout --kill-after=10 "$limit" "$@" 2>&1 |
+        head -c "$MAX_RESULT_SIZE" > "$STATE_DIR/$label" ||
+        rc=${PIPESTATUS[0]}
+    printf '%s\n' "$rc" > "$STATE_DIR/$label.exit"
+}
+
 run_selftests() {
-    local gs_uid run rc
-    gs_uid="$(awk -F: '$1 == "gs" { print $3 }' "$SNAP/etc/passwd")"
+    local run rc1 rc2 sid
 
     # A second live graphical session for contract test 1.
     log "creating a second wayland session for test 1"
-    systemd-run --machine="$MACHINE" --uid=gs \
+    if ! timeout --kill-after=10 30 systemd-run --machine="$MACHINE" --uid=gs \
         --property=PAMName=login --property=Type=exec \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-        --setenv="XDG_RUNTIME_DIR=/run/user/$gs_uid" \
+        --setenv="XDG_RUNTIME_DIR=/run/user/$GS_UID" \
         --unit="gimbal-second-session" --collect \
-        /bin/sleep 600 >> "$LOG_FILE" 2>&1 ||
+        /bin/sleep 600 >> "$LOG_FILE" 2>&1; then
         die "cannot create the second session"
+    fi
     sleep 2
-    systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
-        /usr/bin/loginctl list-sessions --no-legend \
-        > "$STAGING/logind-sessions.txt" 2>&1 || true
+
+    capture_pipe "logind-sessions.txt" 30 \
+        systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
+        /usr/bin/loginctl list-sessions --no-legend
+
+    while IFS= read -r sid; do
+        case "$sid" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        capture_pipe "logind-session-$sid.txt" 30 \
+            systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
+            /usr/bin/loginctl show-session "$sid" \
+                --property=Type --property=Class --property=State
+    done < "$STATE_DIR/logind-sessions.txt"
 
     for run in 1 2; do
         log "running gimbal-session selftest (run $run of 2)"
-        rc=0
-        systemd-run --machine="$MACHINE" --uid=gs \
-            --property=PAMName=login --property=Type=exec \
-            --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-            --setenv="XDG_RUNTIME_DIR=/run/user/$gs_uid" \
-            --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$gs_uid/bus" \
-            --setenv="WLR_BACKENDS=headless" --setenv="WLR_RENDERER=gles2" \
-            --unit="gimbal-selftest-$run" --wait --pipe --collect \
-            /usr/bin/gimbal-session selftest \
-            > "$STAGING/selftest-$run.out" 2>&1 || rc=$?
-        printf '%s\n' "$rc" > "$STAGING/selftest-$run.exit"
-        log "selftest run $run exited $rc"
-        if [ "$rc" -ne 0 ]; then
-            log "selftest run $run did not pass"
-        fi
+        capture_pipe "selftest-$run.out" 240 \
+            systemd-run --machine="$MACHINE" --uid=gs \
+                --property=PAMName=login --property=Type=exec \
+                --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
+                --setenv="XDG_RUNTIME_DIR=/run/user/$GS_UID" \
+                --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$GS_UID/bus" \
+                --setenv="WLR_BACKENDS=headless" --setenv="WLR_RENDERER=gles2" \
+                --unit="gimbal-selftest-$run" --wait --pipe --collect \
+                /usr/bin/gimbal-session selftest
+        log "selftest run $run exited $(cat "$STATE_DIR/selftest-$run.out.exit")"
     done
 
-    if [ "$(cat "$STAGING/selftest-1.exit")" -ne 0 ] ||
-        [ "$(cat "$STAGING/selftest-2.exit")" -ne 0 ]; then
+    # What was actually running after the two sessions, for the review.
+    capture_pipe "running-units.txt" 30 \
+        systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
+        /usr/bin/systemctl list-units --state=running --no-pager
+
+    rc1="$(cat "$STATE_DIR/selftest-1.out.exit")"
+    rc2="$(cat "$STATE_DIR/selftest-2.out.exit")"
+    if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+        log "selftest did not pass (run 1 exit $rc1, run 2 exit $rc2)"
         return 1
     fi
     return 0
@@ -657,18 +881,18 @@ run_selftests() {
 copy_results() {
     log "copying results to $RESULTS"
     local file name size
-    while IFS= read -r file; do
-        [ -n "$file" ] || continue
+    for file in "$STATE_DIR"/canary.log "$STATE_DIR"/*.out \
+        "$STATE_DIR"/*.exit "$STATE_DIR"/*.txt; do
+        [ -f "$file" ] || continue
         name="$(basename "$file")"
         size="$(stat -c %s "$file")"
         if [ "$size" -gt "$MAX_RESULT_SIZE" ]; then
             log "skipping oversized result $name ($size bytes)"
             continue
         fi
-        install -m 0600 -o "$KYLE_USER" -g "$KYLE_USER" "$file" "$RESULTS/$name" ||
+        copy_as_kyle "$file" "$RESULTS/$name" ||
             die "cannot copy result $name"
-    done < <(find "$STAGING" -mindepth 1 -maxdepth 1 -type f ! -type l)
-    chmod 0700 "$RESULTS"
+    done
     log "results are in $RESULTS"
 }
 
@@ -696,16 +920,21 @@ on_signal() {
 
 run_command() {
     require_root
-    check_inputs
     take_lock
+    init_state
+    # Drop captures left by a crashed run so we never copy stale results.
+    rm -f -- "$STATE_DIR"/*.out "$STATE_DIR"/*.exit "$STATE_DIR"/*.txt \
+        "$STATE_DIR"/private-keys.list
     start_watchdog
     trap cleanup_all EXIT
     trap on_signal INT TERM HUP
 
+    read_inputs
+
     # Leftovers from an earlier crashed run are removed up front.
     cleanup_command_quiet
 
-    create_dirs
+    prepare_results
     create_snapshot
     scrub_snapshot
     prepare_snapshot
@@ -718,7 +947,7 @@ run_command() {
 
     cleanup_all
     trap - EXIT INT TERM HUP
-    if [ -n "$(machine_names)" ] || [ -n "$(snapshot_paths)" ]; then
+    if [ -n "$(machine_names)" ] || snapshot_present; then
         log "ERROR: leftovers remain after cleanup"
         exit 1
     fi
@@ -734,21 +963,14 @@ run_command() {
 # `cleanup` command prints.
 cleanup_command_quiet() {
     local name path
-    if [ -f "$ACL_FILE" ] && [ -e "$RENDER_BY_PATH" ]; then
-        local acl_uid
-        acl_uid="$(cat "$ACL_FILE" 2>/dev/null || true)"
-        if [ -n "$acl_uid" ]; then
-            setfacl -x "u:$acl_uid" "$RENDER_BY_PATH" 2>/dev/null || true
-        fi
-        rm -f -- "$ACL_FILE"
-    fi
+    remove_acl || true
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        stop_machine "$name"
+        stop_machine "$name" || true
     done < <(machine_names)
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        delete_snapshot "$path"
+        delete_snapshot "$path" || true
     done < <(snapshot_paths)
 }
 

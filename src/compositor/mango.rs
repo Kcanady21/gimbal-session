@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,12 +119,9 @@ pub fn exec_fd3(args: &[String]) -> u8 {
             return 1;
         }
     };
-    if let Err(err) = fdpass::dup2_onto(fd.as_fd(), 3) {
+    if let Err(err) = fdpass::move_to_fd3(fd) {
         eprintln!("gimbal-session: error: cannot move readiness FIFO to fd 3: {err}");
         return 1;
-    }
-    if fd.as_raw_fd() != 3 {
-        drop(fd);
     }
     let err = Command::new(program).args(rest).exec();
     eprintln!("gimbal-session: error: cannot exec compositor: {err}");

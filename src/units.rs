@@ -3,14 +3,23 @@
 //! Everything here is a thin wrapper around zbus. The core of the program
 //! talks to these wrappers; host unit tests never construct a `Manager`, so
 //! `cargo test` does not open a D-Bus connection.
+//!
+//! Unit waits are driven by the `JobRemoved` signal. Polling `GetUnit` alone
+//! treats a garbage-collected transient unit as "still loading", which made
+//! every stop wait out its timeout. Polling is kept only as a short backstop.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use zbus::block_on;
+use zbus::export::futures_core::Stream;
 use zbus::{
-    Array, Connection, OwnedObjectPath, OwnedVariant, Signature, Structure, Variant,
+    Array, Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Signature,
+    Structure, Variant, block_on,
 };
 
 use crate::logging;
@@ -22,13 +31,26 @@ const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub const MANGO_UNIT: &str = "gimbal-mango.service";
-pub const WATCHER_UNIT: &str = "gimbal-session-bindpid.service";
 pub const SESSION_TARGET: &str = "gimbal-session.target";
 pub const PRE_TARGET: &str = "gimbal-session-pre.target";
+
+/// Per-start watcher unit. Naming it after the `start` pid means a leftover
+/// unit from an earlier start cannot block this one.
+pub fn watcher_unit(start_pid: i32) -> String {
+    format!("gimbal-session-bindpid-{start_pid}.service")
+}
 
 pub struct Manager {
     connection: Connection,
     activation: Connection,
+}
+
+fn is_no_such_unit(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit"
+    )
 }
 
 impl Manager {
@@ -51,26 +73,76 @@ impl Manager {
         block_on(self.connection.call_method(Some(SYSTEMD), path, Some(iface), method, body))
     }
 
-    /// Start a unit and wait until it reports `active`.
-    pub fn start_unit(&self, name: &str) -> Result<(), String> {
-        self.call(
-            SYSTEMD_PATH,
-            MANAGER,
-            "StartUnit",
-            &(name, "replace"),
-        )
-        .map_err(|e| format!("StartUnit {name}: {e}"))?;
-        self.wait_for(name, &["active"], Duration::from_secs(20))
+    /// Subscribe to `JobRemoved` *before* the caller issues the unit method.
+    fn job_stream(&self) -> Result<MessageStream, String> {
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(SYSTEMD)
+            .interface(MANAGER)
+            .member("JobRemoved")
+            .path(SYSTEMD_PATH)
+            .build()
+            .map_err(|e| format!("JobRemoved match rule: {e}"))?;
+        block_on(MessageStream::for_match_rule(
+            rule,
+            &self.connection,
+            Some(NonZeroUsize::new(64).expect("nonzero")),
+        ))
+        .map_err(|e| format!("JobRemoved subscription: {e}"))
     }
 
-    /// Stop a unit and wait until it is gone. Unknown units are fine.
-    pub fn stop_unit(&self, name: &str) -> Result<(), String> {
-        match self.call(SYSTEMD_PATH, MANAGER, "StopUnit", &(name, "replace")) {
-            Ok(_) => {}
-            Err(zbus::Error::MethodError(_, _, _)) => return Ok(()),
-            Err(e) => return Err(format!("StopUnit {name}: {e}")),
+    fn reply_job(reply: zbus::Message) -> Result<OwnedObjectPath, String> {
+        reply
+            .body()
+            .deserialize::<OwnedObjectPath>()
+            .map_err(|e| format!("unit method reply: {e}"))
+    }
+
+    /// Wait for `job` to finish, then check `name` reached one of `wanted`.
+    fn finish_job(
+        &self,
+        stream: &mut MessageStream,
+        action: &str,
+        name: &str,
+        job: &str,
+        wanted: &[&str],
+    ) -> Result<(), String> {
+        match wait_job(stream, job, Duration::from_secs(20)) {
+            Ok(result) if result == "done" => {
+                // Backstop: the signal says done, but confirm the unit state.
+                self.wait_for(name, wanted, Duration::from_secs(2))
+            }
+            Ok(result) => Err(format!("{action} {name}: job result {result}")),
+            Err(err) => {
+                logging::warn(&format!("{action} {name}: {err}; polling as a backstop"));
+                self.wait_for(name, wanted, Duration::from_secs(2))
+            }
         }
-        self.wait_for(name, &["inactive", "failed"], Duration::from_secs(20))
+    }
+
+    /// Start a unit and wait until it reports `active`.
+    pub fn start_unit(&self, name: &str) -> Result<(), String> {
+        let mut stream = self.job_stream()?;
+        let job = match self.call(SYSTEMD_PATH, MANAGER, "StartUnit", &(name, "replace")) {
+            Ok(reply) => Self::reply_job(reply)?,
+            Err(err) if is_no_such_unit(&err) => {
+                return Err(format!("StartUnit {name}: unit is not loaded"));
+            }
+            Err(err) => return Err(format!("StartUnit {name}: {err}")),
+        };
+        self.finish_job(&mut stream, "StartUnit", name, job.as_str(), &["active"])
+    }
+
+    /// Stop a unit and wait until it is gone. Only `NoSuchUnit` means
+    /// "already stopped"; every other method error is real.
+    pub fn stop_unit(&self, name: &str) -> Result<(), String> {
+        let mut stream = self.job_stream()?;
+        let job = match self.call(SYSTEMD_PATH, MANAGER, "StopUnit", &(name, "replace")) {
+            Ok(reply) => Self::reply_job(reply)?,
+            Err(err) if is_no_such_unit(&err) => return Ok(()),
+            Err(err) => return Err(format!("StopUnit {name}: {err}")),
+        };
+        self.finish_job(&mut stream, "StopUnit", name, job.as_str(), &["inactive", "failed"])
     }
 
     /// Start a transient service and wait until its payload was exec'd.
@@ -79,24 +151,44 @@ impl Manager {
         name: &str,
         properties: Vec<(String, Variant<'static>)>,
     ) -> Result<(), String> {
+        let mut stream = self.job_stream()?;
         let aux: Vec<(String, Vec<(String, Variant<'static>)>)> = Vec::new();
-        self.call(
-            SYSTEMD_PATH,
-            MANAGER,
+        let reply = self
+            .call(
+                SYSTEMD_PATH,
+                MANAGER,
+                "StartTransientUnit",
+                &(name, "replace", properties, aux),
+            )
+            .map_err(|e| format!("StartTransientUnit {name}: {e}"))?;
+        let job = Self::reply_job(reply)?;
+        self.finish_job(
+            &mut stream,
             "StartTransientUnit",
-            &(name, "replace", properties, aux),
+            name,
+            job.as_str(),
+            &["active"],
         )
-        .map_err(|e| format!("StartTransientUnit {name}: {e}"))?;
-        self.wait_for(name, &["active"], Duration::from_secs(20))
     }
 
     pub fn unit_active_state(&self, name: &str) -> Result<String, String> {
-        let unit = self.unit_object(name)?;
-        self.property(&unit, UNIT_IFACE, "ActiveState")
+        Ok(match self.unit_object_opt(name)? {
+            Some(unit) => self.property(&unit, UNIT_IFACE, "ActiveState")?,
+            None => "not loaded".into(),
+        })
+    }
+
+    fn unit_active_state_opt(&self, name: &str) -> Result<Option<String>, String> {
+        match self.unit_object_opt(name)? {
+            Some(unit) => self.property(&unit, UNIT_IFACE, "ActiveState").map(Some),
+            None => Ok(None),
+        }
     }
 
     pub fn unit_main_pid(&self, name: &str) -> Result<Option<i32>, String> {
-        let unit = self.unit_object(name)?;
+        let unit = self
+            .unit_object_opt(name)?
+            .ok_or_else(|| format!("{name} is not loaded"))?;
         let value = self.property(&unit, UNIT_IFACE, "MainPID")?;
         let pid: u32 = value.parse().map_err(|_| "bad MainPID".to_string())?;
         Ok(if pid == 0 { None } else { Some(pid as i32) })
@@ -110,15 +202,18 @@ impl Manager {
         self.wait_for(name, &["inactive", "failed"], timeout)
     }
 
-    fn unit_object(&self, name: &str) -> Result<String, String> {
-        let reply = self
-            .call(SYSTEMD_PATH, MANAGER, "GetUnit", &(name,))
-            .map_err(|e| format!("GetUnit {name}: {e}"))?;
-        let path: OwnedObjectPath = reply
-            .body()
-            .deserialize()
-            .map_err(|e| format!("GetUnit reply: {e}"))?;
-        Ok(path.to_string())
+    fn unit_object_opt(&self, name: &str) -> Result<Option<String>, String> {
+        match self.call(SYSTEMD_PATH, MANAGER, "GetUnit", &(name,)) {
+            Ok(reply) => {
+                let path: OwnedObjectPath = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| format!("GetUnit reply: {e}"))?;
+                Ok(Some(path.to_string()))
+            }
+            Err(err) if is_no_such_unit(&err) => Ok(None),
+            Err(err) => Err(format!("GetUnit {name}: {err}")),
+        }
     }
 
     fn property(&self, path: &str, iface: &str, name: &str) -> Result<String, String> {
@@ -140,12 +235,22 @@ impl Manager {
     pub fn wait_for(&self, name: &str, wanted: &[&str], timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.unit_active_state(name) {
-                Ok(state) if wanted.contains(&state.as_str()) => return Ok(()),
-                Ok(state) if state == "failed" && !wanted.contains(&"failed") => {
+            match self.unit_active_state_opt(name) {
+                Ok(Some(state)) if wanted.contains(&state.as_str()) => return Ok(()),
+                Ok(Some(state)) if state == "failed" && !wanted.contains(&"failed") => {
                     return Err(format!("{name} entered failed state"));
                 }
-                Ok(_) | Err(_) => {}
+                Ok(Some(_)) => {}
+                // A transient unit with CollectMode=inactive-or-failed is
+                // garbage-collected once it stops. For a stop that is the
+                // success condition; for a start it means the unit never came
+                // up.
+                Ok(None) if wanted.contains(&"inactive") => return Ok(()),
+                Ok(None) if wanted.contains(&"active") => {
+                    return Err(format!("{name} is not loaded after start"));
+                }
+                Ok(None) => {}
+                Err(_) => {}
             }
             if Instant::now() >= deadline {
                 let state = self
@@ -269,6 +374,61 @@ impl Manager {
     }
 }
 
+/// Read `JobRemoved` messages until `job` finishes. Returns the job result
+/// string (`done`, `failed`, `canceled`, ...).
+///
+/// A timer thread wakes the executor at the deadline, so a job that never
+/// reports cannot hang the login path.
+fn wait_job(stream: &mut MessageStream, job: &str, timeout: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&waker_slot);
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        if let Ok(mut slot) = slot.lock()
+            && let Some(waker) = slot.take()
+        {
+            waker.wake();
+        }
+    });
+
+    block_on(std::future::poll_fn(|cx| {
+        if let Ok(mut slot) = waker_slot.lock() {
+            *slot = Some(cx.waker().clone());
+        }
+        if Instant::now() >= deadline {
+            return Poll::Ready(Err("timed out waiting for the systemd job".to_string()));
+        }
+        loop {
+            match Pin::new(&mut *stream).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err("the user manager connection closed".into()));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(format!("JobRemoved: {err}")));
+                }
+                Poll::Ready(Some(Ok(message))) => {
+                    if let Some(result) = job_removed(&message, job) {
+                        return Poll::Ready(result);
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn job_removed(message: &zbus::Message, job: &str) -> Option<Result<String, String>> {
+    let body = message.body();
+    let (_, path, _unit, result) = body
+        .deserialize::<(u32, OwnedObjectPath, String, String)>()
+        .ok()?;
+    if path.as_str() != job {
+        return None;
+    }
+    Some(Ok(result))
+}
+
 /// Build the `ExecStart=` property for a transient service.
 pub fn exec_start(program: &Path, args: &[String]) -> Result<Variant<'static>, String> {
     let signature = Signature::from_bytes(b"(sasbttttuii)")
@@ -350,4 +510,11 @@ mod tests {
         assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
     }
 
+    #[test]
+    fn watcher_unit_name_is_per_start() {
+        assert_eq!(
+            watcher_unit(4242),
+            "gimbal-session-bindpid-4242.service"
+        );
+    }
 }

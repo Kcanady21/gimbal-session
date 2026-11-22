@@ -12,11 +12,13 @@ use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
+use zbus::Variant;
 
 use crate::env::{self, write_atomic};
 use crate::fallback;
 use crate::logind;
-use crate::units::{Manager, MANGO_UNIT, SESSION_TARGET};
+use crate::process::ProcessId;
+use crate::units::{self, Manager, MANGO_UNIT, SESSION_TARGET, watcher_unit};
 use crate::{Origin, SELFTEST_ALLOWED, SELFTEST_ENV, config};
 
 const STUB_UNIT: &str = "gimbal-selftest-stub.service";
@@ -65,6 +67,7 @@ pub fn run() -> ExitCode {
     }
 
     restore_headless(headless);
+    probe_extra_fds();
     if failed > 0 {
         println!("selftest: {failed} test(s) failed");
         ExitCode::FAILURE
@@ -209,7 +212,12 @@ fn test_readiness() -> Result<(), String> {
     let _ = std::fs::remove_file(&socket);
     match verdict {
         Ok(_) => return Err("a finalize from outside Mango's tree was accepted".into()),
-        Err(reason) => println!("  foreign finalize rejected: {reason}"),
+        Err(reason) => {
+            if !reason.contains("peer is not a child of Mango") {
+                return Err(format!("foreign finalize rejected for the wrong reason: {reason}"));
+            }
+            println!("  foreign finalize rejected: {reason}");
+        }
     }
 
     cleanup();
@@ -307,7 +315,9 @@ fn test_environment_restore() -> Result<(), String> {
         ("XDG_SESSION_DESKTOP".to_string(), "mango".to_string()),
         ("WAYLAND_DISPLAY".to_string(), "wayland-selftest".to_string()),
     ];
-    crate::import_environment(&manager, &entries, &cfg)?;
+    let me = ProcessId::current().ok_or("cannot read /proc/self/stat")?;
+    let watcher = watcher_unit(me.pid);
+    crate::import_environment(&manager, &entries, &cfg, &me, &watcher)?;
 
     crate::teardown(Origin::Selftest)?;
 
@@ -504,6 +514,30 @@ fn fallback_body(cfg_path: &Path, marker: &Path, recorder_log: &Path) -> Result<
         .any(|line| line != "fallback MANGO_NO_SESSION=")
     {
         return Err("fallback kept MANGO_NO_SESSION or recorded a bad line".into());
+    }
+
+    // The compositor identity changed (a different fixture, standing in for a
+    // rebuilt Mango), so the next start gets one more managed attempt.
+    write_config(cfg_path, NEVER_READY, FALLBACK_RECORDER, 3)?;
+    run_start_to_exit("s9e", Duration::from_secs(40))?;
+    let count = fallback::read(marker).count;
+    if count != 3 {
+        return Err(format!(
+            "a changed compositor did not retry the managed path (counter {count}, expected 3)"
+        ));
+    }
+    if recorder_lines(recorder_log) != 4 {
+        return Err("the retry did not fall back after failing".into());
+    }
+
+    // The same identity is now the last failure, so the next start goes
+    // straight to fallback again.
+    run_start_to_exit("s9f", Duration::from_secs(40))?;
+    if fallback::read(marker).count != 3 {
+        return Err("the same-compositor retry changed the counter".into());
+    }
+    if recorder_lines(recorder_log) != 5 {
+        return Err("the same-compositor start did not go straight to fallback".into());
     }
 
     // Simulate Kyle clearing the counter but keeping the history.
@@ -703,4 +737,66 @@ fn fixtures_are_root_owned() -> bool {
     std::fs::metadata(FIXTURE_DIR)
         .map(|meta| meta.uid() == 0)
         .unwrap_or(false)
+}
+
+/// Part C probe for `ExtraFileDescriptors=` on `StartTransientUnit` (r1 B9).
+///
+/// The property is a `a(hs)` array: `(fd, name)`. This starts a throwaway
+/// transient unit that reads `/proc/self/fd/3` and reports what arrived. It is
+/// informational: a failure here does not fail the selftest, because the shim
+/// is the working path until Part C decides otherwise.
+fn probe_extra_fds() {
+    match probe_extra_fds_inner() {
+        Ok(report) => println!("extra-fd probe: {report}"),
+        Err(err) => println!("extra-fd probe: inconclusive: {err}"),
+    }
+}
+
+fn probe_extra_fds_inner() -> Result<String, String> {
+    let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+    let dir = env::session_dir();
+    env::prepare_session_dir(&dir).map_err(|e| format!("session dir: {e}"))?;
+    let out = dir.join("extra-fd-probe.out");
+    let _ = std::fs::remove_file(&out);
+
+    let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let fd = zbus::Fd::from(write_end);
+    let fds: Vec<(zbus::Fd<'static>, String)> = vec![(fd, "readiness".to_string())];
+    let exec = units::exec_start(Path::new("/usr/bin/readlink"), &["/proc/self/fd/3".into()])?;
+    let mut props = units::base_service_properties("extra fd probe", exec, &[], None);
+    // A throwaway probe: run once, keep the unit active so the job result can
+    // be checked, and write readlink's answer to a file we can read.
+    for (name, value) in &mut props {
+        if name == "Type" {
+            *value = Variant::from("oneshot");
+        }
+    }
+    props.push(("RemainAfterExit".into(), Variant::from(true)));
+    props.push(("ExtraFileDescriptors".into(), Variant::from(fds)));
+    props.push((
+        "StandardOutput".into(),
+        Variant::from(format!("file:{}", out.display())),
+    ));
+
+    let unit = "gimbal-extra-fd-probe.service";
+    let result = manager.start_transient(unit, props);
+    // Keep the read end alive while the probe unit runs, so fd 3 is a real
+    // pipe rather than a closed one.
+    let _keep_open = read_end;
+    match result {
+        Ok(()) => {
+            std::thread::sleep(Duration::from_millis(500));
+            let text = std::fs::read_to_string(&out).unwrap_or_default();
+            let _ = std::fs::remove_file(&out);
+            let _ = manager.stop_unit(unit);
+            Ok(format!(
+                "ExtraFileDescriptors accepted; readlink /proc/self/fd/3 -> {}",
+                text.trim()
+            ))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&out);
+            Ok(format!("ExtraFileDescriptors rejected: {err}"))
+        }
+    }
 }

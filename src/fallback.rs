@@ -15,19 +15,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::env::open_nofollow;
 use crate::logging;
+use crate::process::FileIdentity;
 
 pub const MAX_HISTORY: usize = 200;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub count: u32,
+    /// Identity of `compositor.path` at the last failure. A rebuilt or updated
+    /// compositor gets one managed retry even when the count is already 2.
+    pub last_identity: Option<FileIdentity>,
     /// `(unix-seconds, success?, reason)`.
     pub history: Vec<(u64, bool, String)>,
 }
 
 impl State {
-    pub fn should_skip_managed(&self) -> bool {
-        self.count >= 2
+    /// Skip the managed path only when the same compositor has failed twice in
+    /// a row. A different binary identity earns one more managed attempt.
+    pub fn should_skip_managed(&self, current: Option<&FileIdentity>) -> bool {
+        if self.count < 2 {
+            return false;
+        }
+        match (&self.last_identity, current) {
+            (Some(last), Some(current)) => last == current,
+            _ => true,
+        }
     }
 
     /// Failures since the last success, for the notification.
@@ -56,8 +68,17 @@ pub fn state_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("gimbal-session/fallback")
+        .or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        });
+    match base {
+        Some(base) => base.join("gimbal-session/fallback"),
+        // Never the shared /tmp. The session directory is already user-private
+        // and mode 0700.
+        None => crate::env::session_dir().join("fallback"),
+    }
 }
 
 pub fn read(path: &Path) -> State {
@@ -102,6 +123,11 @@ pub fn parse(text: &str) -> Result<State, String> {
             state.count = rest
                 .parse()
                 .map_err(|_| format!("line {}: bad count", idx + 1))?;
+        } else if let Some(rest) = line.strip_prefix("identity ") {
+            state.last_identity = Some(
+                FileIdentity::parse(rest)
+                    .ok_or_else(|| format!("line {}: bad identity", idx + 1))?,
+            );
         } else if let Some(rest) = line.strip_prefix("failure ") {
             let (ts, reason) = rest
                 .split_once(' ')
@@ -124,6 +150,9 @@ pub fn parse(text: &str) -> Result<State, String> {
 
 pub fn serialize(state: &State) -> String {
     let mut out = format!("count {}\n", state.count);
+    if let Some(identity) = &state.last_identity {
+        out.push_str(&format!("identity {}\n", identity.serialize()));
+    }
     for (ts, success, reason) in &state.history {
         if *success {
             out.push_str(&format!("success {ts}\n"));
@@ -144,15 +173,15 @@ fn write(path: &Path, state: &State) -> io::Result<()> {
     crate::env::write_atomic(path, serialize(state).as_bytes())
 }
 
-pub fn record_failure(path: &Path, reason: &str) -> io::Result<()> {
+pub fn record_failure(
+    path: &Path,
+    reason: &str,
+    identity: Option<FileIdentity>,
+) -> io::Result<()> {
     let mut state = read(path);
-    let reason: String = reason
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .take(200)
-        .collect();
     state.count = state.count.saturating_add(1);
-    state.history.push((now(), false, reason));
+    state.last_identity = identity;
+    state.history.push((now(), false, clean_reason(reason)));
     trim(&mut state);
     write(path, &state)
 }
@@ -160,9 +189,23 @@ pub fn record_failure(path: &Path, reason: &str) -> io::Result<()> {
 pub fn record_success(path: &Path) -> io::Result<()> {
     let mut state = read(path);
     state.count = 0;
+    state.last_identity = None;
     state.history.push((now(), true, String::new()));
     trim(&mut state);
     write(path, &state)
+}
+
+/// Cut a failure reason down to its first clause and drop anything after a
+/// `=`. systemd echoes an invalid `NAME=value` back in its error text, and a
+/// value must never end up in the marker or a notification.
+pub fn clean_reason(reason: &str) -> String {
+    let first = reason.lines().next().unwrap_or("");
+    let first = first.split(';').next().unwrap_or(first);
+    let first = match first.find('=') {
+        Some(index) => &first[..index],
+        None => first,
+    };
+    first.trim().chars().take(200).collect()
 }
 
 fn trim(state: &mut State) {
@@ -184,7 +227,6 @@ fn now() -> u64 {
 pub fn exec_fallback(path: &Path) -> ! {
     let env: BTreeMap<String, String> = std::env::vars()
         .filter(|(name, _)| name != "MANGO_NO_SESSION")
-        .filter(|(name, _)| name != "GIMBAL_SESSION_SKIP_LOGIND_CHECK")
         .filter(|(name, _)| name != crate::SELFTEST_ENV)
         .collect();
     let err = Command::new(path).env_clear().envs(env).exec();
@@ -200,6 +242,12 @@ mod tests {
     fn roundtrip() {
         let state = State {
             count: 2,
+            last_identity: Some(FileIdentity {
+                dev: 1,
+                ino: 2,
+                size: 3,
+                mtime: 4,
+            }),
             history: vec![(10, false, "never ready".into()), (20, true, String::new())],
         };
         assert_eq!(parse(&serialize(&state)).unwrap(), state);
@@ -208,17 +256,45 @@ mod tests {
     #[test]
     fn skip_after_two() {
         let mut state = State::default();
-        assert!(!state.should_skip_managed());
+        let identity = FileIdentity {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime: 4,
+        };
+        assert!(!state.should_skip_managed(Some(&identity)));
         state.count = 1;
-        assert!(!state.should_skip_managed());
+        assert!(!state.should_skip_managed(Some(&identity)));
         state.count = 2;
-        assert!(state.should_skip_managed());
+        state.last_identity = Some(identity);
+        assert!(state.should_skip_managed(Some(&identity)));
+        // An unknown current identity cannot prove the compositor changed.
+        assert!(state.should_skip_managed(None));
+        let changed = FileIdentity {
+            dev: 1,
+            ino: 9,
+            size: 3,
+            mtime: 4,
+        };
+        assert!(!state.should_skip_managed(Some(&changed)));
+    }
+
+    #[test]
+    fn reason_is_cut_to_one_clause() {
+        assert_eq!(clean_reason("never ready"), "never ready");
+        assert_eq!(
+            clean_reason("StartUnit failed: Invalid environment=SECRET"),
+            "StartUnit failed: Invalid environment"
+        );
+        assert_eq!(clean_reason("first; second"), "first");
+        assert_eq!(clean_reason("line one\nline two"), "line one");
     }
 
     #[test]
     fn failures_since_success() {
         let state = State {
             count: 2,
+            last_identity: None,
             history: vec![
                 (1, false, "a".into()),
                 (2, true, String::new()),

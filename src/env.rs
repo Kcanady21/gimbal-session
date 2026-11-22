@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{Mode, OFlags, open};
 
 use crate::config::{DENYLIST, is_valid_env_name};
+use crate::process::ProcessId;
 
 pub fn session_dir() -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
@@ -46,19 +47,19 @@ pub fn start_pid_path() -> PathBuf {
     session_dir().join("start.pid")
 }
 
-pub fn write_start_pid(pid: i32) -> io::Result<()> {
-    write_atomic(&start_pid_path(), format!("{pid}\n").as_bytes())
+pub fn write_start_pid(me: &ProcessId) -> io::Result<()> {
+    write_atomic(&start_pid_path(), format!("{}\n", me.serialize()).as_bytes())
 }
 
-pub fn read_start_pid() -> io::Result<Option<i32>> {
+pub fn read_start_pid() -> io::Result<Option<ProcessId>> {
     let file = match open_nofollow(&start_pid_path(), false) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     let mut text = String::new();
-    file.take(64).read_to_string(&mut text)?;
-    Ok(text.trim().parse().ok().filter(|pid| *pid > 0))
+    file.take(128).read_to_string(&mut text)?;
+    Ok(ProcessId::parse(text.trim()))
 }
 
 /// Create the session directory with mode 0700, refusing a symlink or a file
@@ -137,13 +138,22 @@ pub enum Previous {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub unit: String,
-    pub start_pid: i32,
+    /// The `start` process, with its start time, so a reused pid is not it.
+    pub start: ProcessId,
+    /// The per-start watcher unit (`gimbal-session-bindpid-<pid>.service`).
+    pub watcher: String,
     pub entries: Vec<(String, Previous)>,
 }
 
 impl Record {
     /// Build a record for `imported` from the manager environment snapshot.
-    pub fn new(unit: &str, start_pid: i32, manager_env: &BTreeMap<String, String>, imported: &[(String, String)]) -> Self {
+    pub fn new(
+        unit: &str,
+        start: ProcessId,
+        watcher: &str,
+        manager_env: &BTreeMap<String, String>,
+        imported: &[(String, String)],
+    ) -> Self {
         let entries = imported
             .iter()
             .map(|(name, _)| {
@@ -156,7 +166,8 @@ impl Record {
             .collect();
         Self {
             unit: unit.to_string(),
-            start_pid,
+            start,
+            watcher: watcher.to_string(),
             entries,
         }
     }
@@ -166,12 +177,16 @@ impl Record {
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("gimbal-session-record 1\n");
+        let mut out = String::from("gimbal-session-record 2\n");
         out.push_str(&format!("unit {}\n", self.unit));
-        out.push_str(&format!("start {}\n", self.start_pid));
+        out.push_str(&format!("start {}\n", self.start.serialize()));
+        out.push_str(&format!("watcher {}\n", self.watcher));
         for (name, prev) in &self.entries {
             match prev {
                 Previous::Unset => out.push_str(&format!("unset {name}\n")),
+                Previous::Value(value) if value.is_empty() => {
+                    out.push_str(&format!("empty {name}\n"))
+                }
                 Previous::Value(value) => {
                     out.push_str(&format!("set {name} {}\n", hex_encode(value.as_bytes())))
                 }
@@ -182,11 +197,12 @@ impl Record {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines();
-        if lines.next() != Some("gimbal-session-record 1") {
+        if lines.next() != Some("gimbal-session-record 2") {
             return Err("bad record header".into());
         }
         let mut unit = None;
-        let mut start_pid = None;
+        let mut start = None;
+        let mut watcher = None;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         for (idx, line) in lines.enumerate() {
@@ -203,17 +219,32 @@ impl Record {
                     unit = Some(value.to_string());
                 }
                 Some("start") => {
+                    let pid = parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing pid", idx + 2))?;
+                    let ticks = parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing start time", idx + 2))?;
+                    if parts.next().is_some() {
+                        return Err(format!("line {}: trailing data", idx + 2));
+                    }
+                    let value = ProcessId::parse(&format!("{pid} {ticks}"))
+                        .ok_or_else(|| format!("line {}: bad pid or start time", idx + 2))?;
+                    start = Some(value);
+                }
+                Some("watcher") => {
                     let value = parts
                         .next()
-                        .ok_or_else(|| format!("line {}: missing pid", idx + 2))?
-                        .parse::<i32>()
-                        .map_err(|_| format!("line {}: bad pid", idx + 2))?;
-                    if value <= 0 || parts.next().is_some() {
-                        return Err(format!("line {}: bad pid", idx + 2));
+                        .ok_or_else(|| format!("line {}: missing watcher", idx + 2))?;
+                    if parts.next().is_some()
+                        || !value.starts_with("gimbal-session-bindpid-")
+                        || !value.ends_with(".service")
+                    {
+                        return Err(format!("line {}: bad watcher unit", idx + 2));
                     }
-                    start_pid = Some(value);
+                    watcher = Some(value.to_string());
                 }
-                Some(kind @ ("set" | "unset")) => {
+                Some(kind @ ("set" | "unset" | "empty")) => {
                     let name = parts
                         .next()
                         .ok_or_else(|| format!("line {}: missing name", idx + 2))?;
@@ -225,6 +256,11 @@ impl Record {
                             return Err(format!("line {}: trailing data", idx + 2));
                         }
                         entries.push((name.to_string(), Previous::Unset));
+                    } else if kind == "empty" {
+                        if parts.next().is_some() {
+                            return Err(format!("line {}: trailing data", idx + 2));
+                        }
+                        entries.push((name.to_string(), Previous::Value(String::new())));
                     } else {
                         let hex = parts
                             .next()
@@ -244,7 +280,8 @@ impl Record {
         }
         Ok(Self {
             unit: unit.ok_or("record has no unit")?,
-            start_pid: start_pid.ok_or("record has no pid")?,
+            start: start.ok_or("record has no pid")?,
+            watcher: watcher.ok_or("record has no watcher")?,
             entries,
         })
     }
@@ -310,7 +347,11 @@ mod tests {
     fn sample() -> Record {
         Record {
             unit: "gimbal-mango.service".into(),
-            start_pid: 4242,
+            start: ProcessId {
+                pid: 4242,
+                start_time: 987654,
+            },
+            watcher: "gimbal-session-bindpid-4242.service".into(),
             entries: vec![
                 ("WAYLAND_DISPLAY".into(), Previous::Value("wayland-1".into())),
                 ("XCURSOR_SIZE".into(), Previous::Unset),
@@ -326,37 +367,73 @@ mod tests {
     }
 
     #[test]
+    fn empty_previous_value_roundtrips() {
+        let record = Record {
+            unit: "gimbal-mango.service".into(),
+            start: ProcessId {
+                pid: 1,
+                start_time: 2,
+            },
+            watcher: "gimbal-session-bindpid-1.service".into(),
+            entries: vec![("XCURSOR_SIZE".into(), Previous::Value(String::new()))],
+        };
+        let text = record.serialize();
+        assert!(text.contains("\nempty XCURSOR_SIZE\n"), "{text}");
+        assert_eq!(Record::parse(&text).unwrap(), record);
+    }
+
+    #[test]
     fn values_are_hex_so_newlines_are_safe() {
         let record = Record {
             unit: "gimbal-mango.service".into(),
-            start_pid: 1,
+            start: ProcessId {
+                pid: 1,
+                start_time: 2,
+            },
+            watcher: "gimbal-session-bindpid-1.service".into(),
             entries: vec![(
                 "DISPLAY".into(),
                 Previous::Value("line1\nline2\t=x".into()),
             )],
         };
         let text = record.serialize();
-        assert_eq!(text.lines().count(), 4);
+        assert_eq!(text.lines().count(), 5);
         assert_eq!(Record::parse(&text).unwrap(), record);
     }
 
     #[test]
     fn rejects_bad_records() {
-        assert!(Record::parse("gimbal-session-record 2\n").is_err());
-        assert!(Record::parse("gimbal-session-record 1\nunit x\nstart 1\n").is_err());
+        assert!(Record::parse("gimbal-session-record 3\n").is_err());
+        assert!(Record::parse("gimbal-session-record 1\nunit x\nstart 1 2\n").is_err());
         assert!(
-            Record::parse("gimbal-session-record 1\nunit gimbal-mango.service\nstart 1\nset LD_PRELOAD 00\n")
-                .is_err()
+            Record::parse(
+                "gimbal-session-record 2\nunit gimbal-mango.service\nstart 1 2\nwatcher gimbal-session-bindpid-1.service\nset LD_PRELOAD 00\n"
+            )
+            .is_err()
         );
         assert!(
-            Record::parse("gimbal-session-record 1\nunit gimbal-mango.service\nstart 1\nset FOO zz\n")
-                .is_err()
+            Record::parse(
+                "gimbal-session-record 2\nunit gimbal-mango.service\nstart 1 2\nwatcher gimbal-session-bindpid-1.service\nset FOO zz\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Record::parse(
+                "gimbal-session-record 2\nunit gimbal-mango.service\nstart 1\nwatcher gimbal-session-bindpid-1.service\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Record::parse(
+                "gimbal-session-record 2\nunit gimbal-mango.service\nstart 1 2\nwatcher other.service\n"
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn duplicate_names_rejected() {
-        let text = "gimbal-session-record 1\nunit gimbal-mango.service\nstart 1\nunset FOO\nunset FOO\n";
+        let text = "gimbal-session-record 2\nunit gimbal-mango.service\nstart 1 2\nwatcher gimbal-session-bindpid-1.service\nunset FOO\nunset FOO\n";
         assert!(Record::parse(text).is_err());
     }
 

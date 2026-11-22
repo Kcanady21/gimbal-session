@@ -10,6 +10,7 @@ mod fallback;
 mod fdpass;
 mod logind;
 mod logging;
+mod process;
 mod selftest;
 mod units;
 
@@ -28,7 +29,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, Uid, kill_process, pidfd_open, te
 use crate::compositor::mango;
 use crate::config::Config;
 use crate::env::Record;
-use crate::units::{MANGO_UNIT, PRE_TARGET, SESSION_TARGET, WATCHER_UNIT};
+use crate::process::{FileIdentity, ProcessId};
+use crate::units::{MANGO_UNIT, PRE_TARGET, SESSION_TARGET};
 
 /// Internal switch used only by `selftest` when it spawns a real `start`.
 /// Honoured only when the canary's `/etc/gimbal-session/selftest-allowed`
@@ -98,11 +100,12 @@ fn selftest_allowed() -> bool {
     Path::new(SELFTEST_ALLOWED).is_file()
 }
 
-fn process_alive(pid: i32) -> bool {
-    match Pid::from_raw(pid) {
-        Some(pid) => test_kill_process(pid).is_ok(),
-        None => false,
-    }
+fn current_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+
+fn process_alive(id: &ProcessId) -> bool {
+    id.is_alive(&current_exe())
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +117,10 @@ fn cmd_start() -> ExitCode {
         "compositor argv: {}",
         mango::describe_argv(&cfg.compositor_path)
     ));
+    let me = match ProcessId::current() {
+        Some(me) => me,
+        None => return failure("cannot read this process's /proc entry"),
+    };
     let dir = env::session_dir();
     if let Err(err) = env::prepare_session_dir(&dir) {
         return failure(&format!("cannot prepare session directory: {err}"));
@@ -122,7 +129,7 @@ fn cmd_start() -> ExitCode {
     // 1. Stale state: under linger the runtime dir survives logout.
     match env::read_record(&env::record_path()) {
         Ok(Some(record)) => {
-            if process_alive(record.start_pid) {
+            if process_alive(&record.start) {
                 return failure("another gimbal-session start is already running");
             }
             logging::info("found a stale teardown record; tearing it down first");
@@ -135,13 +142,13 @@ fn cmd_start() -> ExitCode {
     }
 
     // Refuse a second start even before a teardown record exists.
-    if let Ok(Some(pid)) = env::read_start_pid()
-        && process_alive(pid)
-        && pid != std::process::id() as i32
+    if let Ok(Some(running)) = env::read_start_pid()
+        && process_alive(&running)
+        && running.pid != me.pid
     {
         return failure("another gimbal-session start is already running");
     }
-    if let Err(err) = env::write_start_pid(std::process::id() as i32) {
+    if let Err(err) = env::write_start_pid(&me) {
         logging::warn(&format!("cannot write start pid: {err}"));
     }
 
@@ -175,14 +182,19 @@ fn cmd_start() -> ExitCode {
                 }
                 Err(err) => logging::warn(&format!("logind check failed: {err}")),
             },
-            Err(err) => return failure(&format!("cannot reach logind: {err}")),
+            Err(err) => {
+                return start_failed(&cfg, &format!("cannot reach logind: {err}"));
+            }
         }
     }
 
-    // 3. After two consecutive failures, go straight to fallback.
+    // 3. After two consecutive failures of the same compositor, go straight to
+    // fallback. A different binary identity (a rebuilt or updated Mango) earns
+    // one more managed attempt.
     let marker = fallback::state_path();
+    let identity = FileIdentity::of(&cfg.compositor_path);
     let state = fallback::read(&marker);
-    if state.should_skip_managed() {
+    if state.should_skip_managed(identity.as_ref()) {
         let reason = state.last_failure_reason().unwrap_or("unknown");
         logging::warn(&format!(
             "{} managed starts failed in a row (last: {reason}); going straight to fallback",
@@ -190,6 +202,9 @@ fn cmd_start() -> ExitCode {
         ));
         let _ = std::fs::remove_file(env::start_pid_path());
         fallback::exec_fallback(&cfg.fallback_path);
+    }
+    if state.count >= 2 {
+        logging::info("the compositor changed since the last failure; trying one managed start");
     }
 
     // 4. The bindpid watcher comes first, so a crash from here on is covered.
@@ -200,9 +215,12 @@ fn cmd_start() -> ExitCode {
             return start_failed(&cfg, "the systemd user manager is unreachable");
         }
     };
-    if let Err(err) = start_watcher(&manager) {
-        logging::warn(&format!("cannot start the bindpid watcher: {err}"));
-    }
+    let watcher = match start_watcher(&manager, me.pid) {
+        Ok(watcher) => watcher,
+        // Without the watcher a crash or `stop` would leave the environment
+        // imported and Mango running, so this is a failed start.
+        Err(err) => return start_failed(&cfg, &format!("cannot start the bindpid watcher: {err}")),
+    };
 
     // 5. Preparatory target.
     if let Err(err) = manager.start_unit(PRE_TARGET) {
@@ -222,7 +240,7 @@ fn cmd_start() -> ExitCode {
     };
 
     // 9 + 10. Import, record, then the session target.
-    if let Err(err) = import_environment(&manager, &finalized, &cfg) {
+    if let Err(err) = import_environment(&manager, &finalized, &cfg, &me, &watcher) {
         return start_failed(&cfg, &format!("environment import failed: {err}"));
     }
     if let Err(err) = manager.start_unit(SESSION_TARGET) {
@@ -271,9 +289,9 @@ fn cmd_start() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn start_watcher(manager: &units::Manager) -> Result<(), String> {
+fn start_watcher(manager: &units::Manager, start_pid: i32) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let args = vec!["watch".to_string(), std::process::id().to_string()];
+    let args = vec!["watch".to_string(), start_pid.to_string()];
     let exec = units::exec_start(&exe, &args)?;
     let mut environment = Vec::new();
     for name in [
@@ -293,16 +311,23 @@ fn start_watcher(manager: &units::Manager) -> Result<(), String> {
         &environment,
         None,
     );
-    manager.start_transient(WATCHER_UNIT, props)
+    let unit = units::watcher_unit(start_pid);
+    manager.start_transient(&unit, props)?;
+    Ok(unit)
 }
 
 fn start_failed(cfg: &Config, reason: &str) -> ExitCode {
+    let reason = fallback::clean_reason(reason);
     logging::error(&format!("managed start failed before readiness: {reason}"));
     if let Err(err) = teardown(Origin::Start) {
         logging::warn(&format!("teardown after failed start: {err}"));
     }
     let marker = fallback::state_path();
-    if let Err(err) = fallback::record_failure(&marker, reason) {
+    if let Err(err) = fallback::record_failure(
+        &marker,
+        &reason,
+        FileIdentity::of(&cfg.compositor_path),
+    ) {
         logging::warn(&format!("cannot update fallback marker: {err}"));
     }
     logging::warn(&format!(
@@ -316,6 +341,8 @@ pub(crate) fn import_environment(
     manager: &units::Manager,
     finalized: &[(String, String)],
     cfg: &Config,
+    me: &ProcessId,
+    watcher: &str,
 ) -> Result<Record, String> {
     let allow = cfg.allowlist();
     let filtered: Vec<(String, String)> = finalized
@@ -324,7 +351,7 @@ pub(crate) fn import_environment(
         .cloned()
         .collect();
     let manager_env = manager.environment()?;
-    let record = Record::new(MANGO_UNIT, std::process::id() as i32, &manager_env, &filtered);
+    let record = Record::new(MANGO_UNIT, *me, watcher, &manager_env, &filtered);
     // The record must exist before anything changes.
     env::write_record(&env::record_path(), &record)
         .map_err(|e| format!("cannot write teardown record: {e}"))?;
@@ -548,6 +575,14 @@ pub(crate) fn accept_finalize(
     if !peer_descends_from(peer_pid, mango_pid, self_exe) {
         return Err("peer is not a child of Mango".into());
     }
+    // The peer is provably alive here: finalize waits for our ack before it
+    // exits, so /proc/<peer> cannot disappear between the checks and the read.
+    let Some(peer) = Pid::from_raw(peer_pid) else {
+        return Err("peer has no pid".into());
+    };
+    if test_kill_process(peer).is_err() {
+        return Err("peer exited before the finalize message was read".into());
+    }
 
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
@@ -569,7 +604,11 @@ pub(crate) fn accept_finalize(
             Err(err) => return Err(format!("reading finalize message: {err}")),
         }
     }
-    parse_finalize(&data, allow)
+    let vars = parse_finalize(&data, allow)?;
+    if let Err(err) = stream.write_all(b"K") {
+        return Err(format!("cannot acknowledge finalize: {err}"));
+    }
+    Ok(vars)
 }
 
 /// `peer` must be Mango's own child, or one `/bin/sh` hop below it. dash does
@@ -654,8 +693,12 @@ fn parse_finalize(data: &[u8], allow: &[String]) -> Result<Vec<(String, String)>
 // finalize (internal, run by Mango's `-s`)
 
 fn cmd_finalize() -> ExitCode {
-    // stdin is Mango's status pipe. Close it at once, without reading.
-    fdpass::close_stdin();
+    // stdin is Mango's status pipe. Replace it with /dev/null at once, without
+    // reading or closing it: closing fd 0 would let the next socket take that
+    // number.
+    if let Err(err) = detach_stdin() {
+        return failure(&format!("cannot detach stdin: {err}"));
+    }
 
     let cfg = load_config();
     let allow = cfg.allowlist();
@@ -681,8 +724,30 @@ fn cmd_finalize() -> ExitCode {
     if let Err(err) = stream.write_all(&payload) {
         return failure(&format!("cannot send finalize: {err}"));
     }
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    // The server reads until EOF, so end our write side but keep reading.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Wait for start's one-byte ack. `start` keeps us alive while it checks
+    // our /proc entry, then acks; exiting immediately would race that check.
+    let mut ack = [0u8; 1];
+    let accepted = match stream.set_read_timeout(Some(Duration::from_secs(5))) {
+        Ok(()) => stream.read_exact(&mut ack).is_ok() && ack[0] == b'K',
+        Err(err) => return failure(&format!("cannot set ack timeout: {err}")),
+    };
+    if !accepted {
+        return failure("start did not acknowledge the finalize message");
+    }
     ExitCode::SUCCESS
+}
+
+/// Point fd 0 at `/dev/null` without closing it.
+fn detach_stdin() -> std::io::Result<()> {
+    let null = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::stdio::dup2_stdin(&null)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -696,12 +761,12 @@ fn cmd_stop() -> ExitCode {
     };
     let running = record
         .as_ref()
-        .map(|record| record.start_pid)
-        .filter(|pid| process_alive(*pid))
-        .or_else(|| env::read_start_pid().ok().flatten().filter(|pid| process_alive(*pid)));
-    if let Some(pid) = running {
+        .map(|record| record.start)
+        .filter(process_alive)
+        .or_else(|| env::read_start_pid().ok().flatten().filter(process_alive));
+    if let Some(start) = running {
         logging::info("signalling the running start; it will tear down");
-        if let Some(pid) = Pid::from_raw(pid)
+        if let Some(pid) = Pid::from_raw(start.pid)
             && let Err(err) = kill_process(pid, Signal::TERM)
         {
             return failure(&format!("cannot signal start: {err}"));
@@ -747,45 +812,89 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     let manager = match units::Manager::connect() {
         Ok(manager) => manager,
         Err(err) => {
-            remove_runtime_files();
+            // Without the manager nothing can be stopped or restored; keep the
+            // record so a later teardown can retry the environment restore.
+            remove_runtime_files(false);
             return Err(format!("user manager: {err}"));
         }
     };
+    let record = match env::read_record(&env::record_path()) {
+        Ok(record) => record,
+        Err(err) => {
+            logging::warn(&format!("cannot read teardown record: {err}"));
+            None
+        }
+    };
+    let start_pid = env::read_start_pid().ok().flatten();
+    let watcher = record
+        .as_ref()
+        .map(|record| record.watcher.clone())
+        .or_else(|| start_pid.map(|start| units::watcher_unit(start.pid)))
+        .or_else(|| ProcessId::current().map(|me| units::watcher_unit(me.pid)));
+
+    // Teardown is best-effort: every step runs even when an earlier one fails,
+    // so Mango and the targets are never left up because of one D-Bus error.
+    let mut errors = Vec::new();
 
     // Hook point for S2: stop app scopes first.
     stop_app_scopes_hook();
 
     if let Err(err) = manager.stop_unit(SESSION_TARGET) {
         logging::warn(&format!("stopping {SESSION_TARGET}: {err}"));
+        errors.push(format!("stopping {SESSION_TARGET}: {err}"));
     }
 
-    restore_environment(&manager)?;
+    let environment_restored = match restore_environment(&manager) {
+        Ok(()) => true,
+        Err(err) => {
+            logging::warn(&format!("restoring the environment: {err}"));
+            errors.push(format!("restoring the environment: {err}"));
+            false
+        }
+    };
 
-    if manager.unit_is_active(MANGO_UNIT)
-        && let Err(err) = manager.stop_unit(MANGO_UNIT)
-    {
+    if let Err(err) = manager.stop_unit(MANGO_UNIT) {
         logging::warn(&format!("stopping {MANGO_UNIT}: {err}"));
+        errors.push(format!("stopping {MANGO_UNIT}: {err}"));
     }
     if let Err(err) = manager.stop_unit(PRE_TARGET) {
         logging::warn(&format!("stopping {PRE_TARGET}: {err}"));
+        errors.push(format!("stopping {PRE_TARGET}: {err}"));
     }
 
-    remove_runtime_files();
+    remove_runtime_files(environment_restored);
+    if !environment_restored {
+        logging::warn(
+            "keeping the teardown record; a later teardown will retry the environment restore",
+        );
+    }
 
     if origin != Origin::Watcher
-        && let Err(err) = manager.stop_unit(WATCHER_UNIT)
+        && let Some(watcher) = watcher
+        && let Err(err) = manager.stop_unit(&watcher)
     {
-        logging::warn(&format!("stopping {WATCHER_UNIT}: {err}"));
+        logging::warn(&format!("stopping {watcher}: {err}"));
+        errors.push(format!("stopping {watcher}: {err}"));
     }
 
-    let dir = env::session_dir();
-    let _ = std::fs::remove_dir(&dir);
-    logging::info("teardown complete");
-    Ok(())
+    if environment_restored {
+        let dir = env::session_dir();
+        let _ = std::fs::remove_dir(&dir);
+    }
+    if errors.is_empty() {
+        logging::info("teardown complete");
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
-fn remove_runtime_files() {
-    let _ = std::fs::remove_file(env::record_path());
+/// Remove the runtime files. The teardown record is kept when the environment
+/// restore failed, so a later teardown can retry it.
+fn remove_runtime_files(remove_record: bool) {
+    if remove_record {
+        let _ = std::fs::remove_file(env::record_path());
+    }
     let _ = std::fs::remove_file(env::start_pid_path());
     let _ = std::fs::remove_file(env::socket_path());
     let _ = std::fs::remove_file(env::ready_fifo_path());
@@ -916,12 +1025,16 @@ fn cmd_status() -> ExitCode {
     };
     let running = record
         .as_ref()
-        .map(|r| process_alive(r.start_pid))
+        .map(|r| process_alive(&r.start))
         .unwrap_or(false);
     println!("running: {}", if running { "yes" } else { "no" });
     if let Some(record) = &record {
-        println!("record start pid: {}", record.start_pid);
+        println!(
+            "record start pid: {} (start time {})",
+            record.start.pid, record.start.start_time
+        );
         println!("record mango unit: {}", record.unit);
+        println!("record watcher unit: {}", record.watcher);
         println!("imported: {}", record.names().join(" "));
         if !running {
             println!("record: stale (start is gone)");
@@ -929,10 +1042,10 @@ fn cmd_status() -> ExitCode {
     } else {
         println!("record: none");
     }
-    if let Ok(Some(pid)) = env::read_start_pid()
-        && process_alive(pid)
+    if let Ok(Some(start)) = env::read_start_pid()
+        && process_alive(&start)
     {
-        println!("start pid: {pid}");
+        println!("start pid: {} (start time {})", start.pid, start.start_time);
     }
     println!("mango unit: {MANGO_UNIT}");
     if let Ok(manager) = units::Manager::connect() {
@@ -956,6 +1069,14 @@ fn cmd_status() -> ExitCode {
     println!("fallback count: {}", state.count);
     if let Some(reason) = state.last_failure_reason() {
         println!("last fallback reason: {reason}");
+    }
+    let identity = FileIdentity::of(&cfg.compositor_path);
+    if state.should_skip_managed(identity.as_ref()) {
+        println!("next login: fallback (the same compositor failed twice)");
+    } else if state.count >= 2 {
+        println!("next login: one managed retry (the compositor changed)");
+    } else {
+        println!("next login: managed start");
     }
     println!("compositor: {}", cfg.compositor_path.display());
     println!("fallback: {}", cfg.fallback_path.display());
