@@ -602,6 +602,16 @@ prepare_snapshot() {
 
     created="$root/var/lib/systemd/linger"
     mkdir -p "$created"
+    # The snapshot carries the host's linger entries. A lingering user whose
+    # /home is not in the snapshot (kyle) starts a user manager that fails on
+    # every boot, so only gs may linger here.
+    for entry in "$created"/*; do
+        [ -e "$entry" ] || continue
+        name="${entry##*/}"
+        [ "$name" = gs ] && continue
+        rm -f -- "$entry"
+        log "removed lingering user $name from the snapshot"
+    done
     : > "$created/gs"
     chmod 0644 "$created/gs"
 
@@ -847,9 +857,12 @@ run_selftests() {
         systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
         /usr/bin/loginctl list-sessions --no-legend
 
+    # logind gives sessions without a VT or audit session a `c` prefix (c1, c2),
+    # so accepting digits alone skipped every session the canary creates. The
+    # id is only an argv element and a file-name label below.
     while read -r sid _; do
         case "$sid" in
-            '' | *[!0-9]*) continue ;;
+            '' | *[!a-z0-9]*) continue ;;
         esac
         capture_pipe "logind-session-$sid.txt" 30 \
             systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \

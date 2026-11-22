@@ -40,7 +40,13 @@ pub fn run() -> ExitCode {
     }
 
     println!("gimbal-session selftest: contract tests 1-5 and 7-9");
-    let headless = ensure_headless();
+    let headless = match ensure_headless() {
+        Ok(previous) => previous,
+        Err(err) => {
+            eprintln!("gimbal-session: selftest: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     type TestFn = fn() -> Result<(), String>;
     let tests: [(&str, TestFn); 8] = [
@@ -96,35 +102,98 @@ fn cfg() -> config::Config {
 
 /// The canary has no DRM output; Mango must run on wlroots' headless backend.
 /// These are put in the user manager environment for the duration of the test
-/// and removed afterwards.
-fn ensure_headless() -> (Option<String>, Option<String>) {
+/// and removed afterwards. The render node is pinned as well, so wlroots
+/// cannot search `/dev/dri` and pick a different one.
+type PreviousEnvironment = [(&'static str, Option<String>); 3];
+
+fn ensure_headless() -> Result<Option<PreviousEnvironment>, String> {
+    let node = pick_render_node(&render_nodes()?)?;
     let Ok(manager) = Manager::connect() else {
-        return (None, None);
+        eprintln!(
+            "gimbal-session: selftest: no user manager; the headless environment stays unset"
+        );
+        return Ok(None);
     };
     let env = manager.environment().unwrap_or_default();
-    let previous = (
-        env.get("WLR_BACKENDS").cloned(),
-        env.get("WLR_RENDERER").cloned(),
-    );
+    let previous: PreviousEnvironment = [
+        ("WLR_BACKENDS", env.get("WLR_BACKENDS").cloned()),
+        ("WLR_RENDERER", env.get("WLR_RENDERER").cloned()),
+        (
+            "WLR_RENDER_DRM_DEVICE",
+            env.get("WLR_RENDER_DRM_DEVICE").cloned(),
+        ),
+    ];
     if let Err(err) = manager.set_environment(&[
         ("WLR_BACKENDS".into(), "headless".into()),
         ("WLR_RENDERER".into(), "gles2".into()),
+        ("WLR_RENDER_DRM_DEVICE".into(), node.display().to_string()),
     ]) {
         eprintln!("gimbal-session: selftest: cannot set headless backend: {err}");
     }
-    previous
+    Ok(Some(previous))
 }
 
-fn restore_headless(previous: (Option<String>, Option<String>)) {
+/// The render nodes the container can see, each with whether this process can
+/// open it read-write. The selftest runs as the user Mango will run as.
+fn render_nodes() -> Result<Vec<(PathBuf, bool)>, String> {
+    let dir = Path::new("/dev/dri");
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
+    let mut nodes = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix("renderD")) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let usable = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .is_ok();
+        nodes.push((path, usable));
+    }
+    Ok(nodes)
+}
+
+/// wlroots would search `/dev/dri` itself. A second usable node would make
+/// that choice arbitrary, so require exactly one and say why otherwise.
+fn pick_render_node(nodes: &[(PathBuf, bool)]) -> Result<PathBuf, String> {
+    let mut usable = nodes
+        .iter()
+        .filter(|(_, usable)| *usable)
+        .map(|(path, _)| path);
+    let Some(first) = usable.next() else {
+        return Err(
+            "no /dev/dri/renderD* node can be opened read-write; Mango cannot start headless"
+                .into(),
+        );
+    };
+    if let Some(second) = usable.next() {
+        return Err(format!(
+            "more than one /dev/dri/renderD* node can be opened read-write ({} and {}); \
+             refusing to guess",
+            first.display(),
+            second.display()
+        ));
+    }
+    Ok(first.clone())
+}
+
+fn restore_headless(previous: Option<PreviousEnvironment>) {
+    let Some(previous) = previous else {
+        return;
+    };
     let Ok(manager) = Manager::connect() else {
         return;
     };
     let mut set = Vec::new();
     let mut unset = Vec::new();
-    for (name, value) in [
-        ("WLR_BACKENDS", previous.0),
-        ("WLR_RENDERER", previous.1),
-    ] {
+    for (name, value) in previous {
         match value {
             Some(value) => set.push((name.to_string(), value)),
             None => unset.push(name.to_string()),
@@ -798,5 +867,43 @@ fn probe_extra_fds_inner() -> Result<String, String> {
             let _ = std::fs::remove_file(&out);
             Ok(format!("ExtraFileDescriptors rejected: {err}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(path: &str, usable: bool) -> (PathBuf, bool) {
+        (PathBuf::from(path), usable)
+    }
+
+    #[test]
+    fn exactly_one_usable_render_node_is_picked() {
+        let nodes = [
+            node("/dev/dri/renderD128", false),
+            node("/dev/dri/renderD129", true),
+        ];
+        assert_eq!(
+            pick_render_node(&nodes).unwrap(),
+            PathBuf::from("/dev/dri/renderD129")
+        );
+    }
+
+    #[test]
+    fn no_usable_render_node_is_an_error() {
+        let nodes = [node("/dev/dri/renderD129", false)];
+        let err = pick_render_node(&nodes).unwrap_err();
+        assert!(err.contains("no /dev/dri/renderD*"), "{err}");
+    }
+
+    #[test]
+    fn two_usable_render_nodes_are_an_error() {
+        let nodes = [
+            node("/dev/dri/renderD128", true),
+            node("/dev/dri/renderD129", true),
+        ];
+        let err = pick_render_node(&nodes).unwrap_err();
+        assert!(err.contains("more than one"), "{err}");
     }
 }
