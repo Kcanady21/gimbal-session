@@ -41,7 +41,7 @@ readonly RENDER_BY_PATH="/dev/dri/by-path/pci-0000:11:00.0-render"
 readonly MAX_BINARY_SIZE=$((64 * 1024 * 1024))
 readonly MAX_UNIT_SIZE=$((64 * 1024))
 readonly MAX_RESULT_SIZE=$((8 * 1024 * 1024))
-readonly TIME_LIMIT=600
+readonly TIME_LIMIT=900
 
 STAMP=""
 SNAP=""
@@ -132,15 +132,15 @@ init_state() {
 prepare_results() {
     if [ -e "$RESULTS_ROOT" ] || [ -L "$RESULTS_ROOT" ]; then
         [ -d "$RESULTS_ROOT" ] && [ ! -L "$RESULTS_ROOT" ] ||
-            die "$RESULTS_ROOT is not a real directory"
-        chown root:root "$RESULTS_ROOT"
-        chmod 0755 "$RESULTS_ROOT"
+            die "$RESULTS_ROOT is not a real directory; remove it and retry"
+        [ "$(stat -c %u:%g:%a "$RESULTS_ROOT")" = "0:0:755" ] ||
+            die "$RESULTS_ROOT is not root:root mode 0755; remove it and retry"
     else
         install -d -m 0755 -o root -g root "$RESULTS_ROOT" ||
             die "cannot create $RESULTS_ROOT"
     fi
-    [ "$(stat -c %u:%a "$RESULTS_ROOT")" = "0:755" ] ||
-        die "$RESULTS_ROOT must be root-owned mode 0755"
+    [ "$(stat -c %u:%g:%a "$RESULTS_ROOT")" = "0:0:755" ] ||
+        die "$RESULTS_ROOT must be root:root mode 0755"
 
     STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
     RESULTS="$RESULTS_ROOT/$STAMP"
@@ -365,11 +365,6 @@ cleanup_command() {
         log "WARNING: a gimbal-canary machine or snapshot is still present"
         exit 1
     fi
-    if [ -d "$RESULTS_ROOT" ]; then
-        rm -rf -- "$RESULTS_ROOT/cleanup.log"
-        install -m 0644 -o root -g root "$LOG_FILE" "$RESULTS_ROOT/cleanup.log" ||
-            log "cannot write $RESULTS_ROOT/cleanup.log"
-    fi
 }
 
 # --- run -------------------------------------------------------------------
@@ -570,16 +565,31 @@ scrub_snapshot() {
 # match empty files; -1048576c is the exact byte limit asked for.
 scrub_private_keys() {
     local root=$1 list="$STATE_DIR/private-keys.list" dir file count=0
+    local -a trees=()
+    local -a status
     : > "$list"
     for dir in etc var/lib opt srv usr/local usr/share/ollama; do
-        if [ ! -d "$root/$dir" ]; then
+        if [ -d "$root/$dir" ]; then
+            trees+=("$root/$dir")
+        else
             log "not present: /$dir (private-key scan)"
-            continue
         fi
-        find "$root/$dir" -type f -size -1048576c -print0 2>/dev/null |
-            xargs -0 --no-run-if-empty grep -lZ -e 'PRIVATE KEY-----' \
-                >> "$list" 2>/dev/null || true
     done
+    if [ "${#trees[@]}" -gt 0 ]; then
+        # One bounded scan. A cold cache over /var/lib (flatpak, docker) can
+        # take minutes, so a timeout means the scrub is incomplete and the run
+        # must stop before booting.
+        if find "${trees[@]}" -type f -size -1048576c -print0 2>/dev/null |
+            timeout --kill-after=10 180 xargs -0 --no-run-if-empty \
+                grep -lZ -e 'PRIVATE KEY-----' >> "$list" 2>/dev/null; then
+            :
+        else
+            status=("${PIPESTATUS[@]}")
+            if [ "${status[1]}" -eq 124 ] || [ "${status[1]}" -eq 137 ]; then
+                die "private-key scan timed out; the snapshot scrub is incomplete"
+            fi
+        fi
+    fi
     while IFS= read -r -d '' file; do
         log "scrubbed private key file: ${file#"$root"}"
         rm -f -- "$file"
@@ -593,7 +603,8 @@ prepare_snapshot() {
     log "preparing test user and files in the snapshot"
 
     local gs_uid created
-    useradd --root "$root" --create-home --shell /bin/bash gs >> "$LOG_FILE" 2>&1 || true
+    timeout --kill-after=10 60 useradd --root "$root" --create-home --shell /bin/bash gs >> "$LOG_FILE" 2>&1 ||
+        true
     gs_uid="$(awk -F: '$1 == "gs" { print $3 }' "$root/etc/passwd")"
     [ -n "$gs_uid" ] || die "could not create user gs in the snapshot"
     GS_UID="$gs_uid"
@@ -625,7 +636,8 @@ prepare_snapshot() {
     mask_units "$root"
 
     mkdir -p "$root/home/gs/.config" "$root/home/gs/.local/state"
-    chown -R "$gs_uid:$gs_uid" "$root/home/gs"
+    timeout --kill-after=10 120 chown -R "$gs_uid:$gs_uid" "$root/home/gs" ||
+        die "cannot chown /home/gs in the snapshot"
     chmod 0700 "$root/home/gs"
 }
 
@@ -824,7 +836,7 @@ capture_pipe() {
 }
 
 run_selftests() {
-    local run rc1 rc2 sid
+    local run rc1 rc2 sid previous state
 
     # A second live graphical session for contract test 1.
     log "creating a second wayland session for test 1"
@@ -842,7 +854,7 @@ run_selftests() {
         systemd-run --machine="$MACHINE" --quiet --wait --pipe --collect \
         /usr/bin/loginctl list-sessions --no-legend
 
-    while IFS= read -r sid; do
+    while read -r sid _; do
         case "$sid" in
             '' | *[!0-9]*) continue ;;
         esac
@@ -853,6 +865,21 @@ run_selftests() {
     done < "$STATE_DIR/logind-sessions.txt"
 
     for run in 1 2; do
+        # `timeout` kills only the systemd-run client; a timed-out selftest
+        # keeps running inside the container and would overlap the next run.
+        if [ "$run" -gt 1 ]; then
+            previous=$((run - 1))
+            state="$(timeout --kill-after=10 15 systemctl --machine="$MACHINE" \
+                is-active "gimbal-selftest-$previous.service" 2>/dev/null || true)"
+            case "$state" in
+                active | activating | deactivating | reloading)
+                    timeout --kill-after=10 30 systemctl --machine="$MACHINE" \
+                        stop "gimbal-selftest-$previous.service" >> "$LOG_FILE" 2>&1 ||
+                        true
+                    log "stopped leftover gimbal-selftest-$previous.service from run $previous"
+                    ;;
+            esac
+        fi
         log "running gimbal-session selftest (run $run of 2)"
         capture_pipe "selftest-$run.out" 240 \
             systemd-run --machine="$MACHINE" --uid=gs \
@@ -865,6 +892,12 @@ run_selftests() {
                 /usr/bin/gimbal-session selftest
         log "selftest run $run exited $(cat "$STATE_DIR/selftest-$run.out.exit")"
     done
+
+    # The snapshot keeps the host's /etc/systemd/user/*.wants, so global user
+    # units may have started in gs's session. Part C needs to see them.
+    capture_pipe "gs-user-units.txt" 30 \
+        /usr/bin/systemctl --user --machine="gs@$MACHINE" \
+        list-units --state=running --no-pager
 
     # What was actually running after the two sessions, for the review.
     capture_pipe "running-units.txt" 30 \

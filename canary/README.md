@@ -17,8 +17,11 @@ without touching Kyle's running desktop. It:
 7. deletes the container and the snapshot, and verifies nothing named
    `gimbal-canary-*` is left.
 
-The run has a 10-minute overall limit and exits 0 only when both `selftest`
-runs pass contract tests 1–5 and 7–9.
+The run has a 15-minute (900 s) overall watchdog limit and exits 0 only when
+both `selftest` runs pass contract tests 1–5 and 7–9. The watchdog is a real
+hang detector: the per-step limits (boot, two 240 s selftests, the 180 s
+private-key scan) add up to less than that, so reaching it means something
+blocked instead of merely running slowly.
 
 Only three arguments are accepted: `run`, `cleanup`, `status`. Anything else
 (including an extra argument) exits 2. The script reads no `$HOME`, `$XDG_*`
@@ -85,10 +88,12 @@ file outside the allowed paths.
 - `/run/gimbal-session-canary/` — root-owned, mode 0700, recreated each run.
   The log, the ACL uid record, the input copies and the selftest captures all
   live here. Nothing another user or the container controls is written here;
-- `/tmp/gimbal-s1-canary/` — root-owned, mode 0755. The per-run
-  `<timestamp>/` directory is created fresh by root, then chowned to Kyle;
-  every file inside it is written by `setpriv --reuid=kyle … tee`, never by
-  root;
+- `/tmp/gimbal-s1-canary/` — the parent must already be, or be created as, a
+  real root:root mode 0755 directory; if anything else exists at that path the
+  run stops and asks Kyle to remove it. The per-run `<timestamp>/` directory
+  is created fresh by root, then chowned to Kyle; every file inside it is
+  written by `setpriv --reuid=kyle … tee`, never by root. Root writes no file
+  directly under `/tmp/gimbal-s1-canary/`;
 - the systemd-nspawn machine registration `gimbal-canary-*` (terminate).
 
 It never writes to the host's `/etc`, `/usr`, `/home` or running units, and
@@ -153,7 +158,9 @@ and test output comes back to Kyle. Before booting, the script:
 - removes `/etc/apt/auth.conf` and `/etc/apt/auth.conf.d/*`;
 - runs a generic pass: deletes every regular file under 1 MiB under `/etc`,
   `/var/lib`, `/opt`, `/srv`, `/usr/local` and `/usr/share/ollama` whose
-  contents contain `PRIVATE KEY-----`.
+  contents contain `PRIVATE KEY-----`. The scan is one pipeline under a 180 s
+  `timeout`; if it times out, the run stops before boot because the scrub
+  would be incomplete.
 
 It logs every path it scrubbed, and what it looked for and did **not** find,
 so the run log is a complete report. `notes/S1.md` records the same list.
@@ -208,8 +215,11 @@ Also everything whose file name matches `*ollama*`, `*docker*`, `*sunshine*`,
 `*avahi*`, `*cloud-init*`, `*tailscale*` or `*forticlient*` in the snapshot's
 system unit directories.
 
-The running-unit list inside the container is captured through `--pipe` so
-the review can see what actually started.
+The system and user (`gs`) running-unit lists inside the container are
+captured through `--pipe` so the review can see what actually started. The
+snapshot keeps the host's `/etc/systemd/user/*.wants`, so global user units
+may appear in `gs`'s list even though the host enablement symlinks under
+`/etc/systemd/system` were removed.
 
 ## Dry-read: the exact root commands per step
 
@@ -227,27 +237,30 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
    -maxdepth 1 -type f \( -name '*.target' -o -name '*.slice' \) -printf
    '%f\n'`; the same `head` for each validated name into
    `<state>/units/<name>`.
-3. Results parent: verify or `install -d -m 0755 -o root -g root
-   /tmp/gimbal-s1-canary`; `mkdir -m 0700 /tmp/gimbal-s1-canary/<stamp>`;
-   `chown kyle:kyle` the new directory.
+3. Results parent: if `/tmp/gimbal-s1-canary` exists it must be a real
+   `root:root` mode 0755 directory, otherwise the run refuses; if absent,
+   `install -d -m 0755 -o root -g root /tmp/gimbal-s1-canary`. Then
+   `mkdir -m 0700 /tmp/gimbal-s1-canary/<stamp>` and `chown kyle:kyle` the new
+   directory. Root writes no file directly in the parent.
 4. Snapshot: `btrfs subvolume snapshot / <snap>`.
 5. Scrub: `: >` on shadow/gshadow files; `find … -mindepth 1 -delete` on
    NetworkManager profiles and `/etc/ssl/private`; `find … -name
    'ssh_host_*_key' -delete`; `rm -rf <snap>/root` + `mkdir -m 0700`; `rm -rf`
    on the VPN/credential paths listed above; `find <snap>/etc -maxdepth 4
    -type f \( -iname '*charon*' -o -iname '*ipsec*' -o -iname '*swanctl*' \)
-   -delete`; `: > <snap>/etc/machine-id`; `find <tree> -type f -size
-   -1048576c -print0 | xargs -0 grep -lZ -e 'PRIVATE KEY-----'`, then `rm -f`
-   each listed file.
-6. Prepare: `useradd --root <snap> --create-home --shell /bin/bash gs`;
-   capture `gs`'s uid from `<snap>/etc/passwd`; `mkdir -p
+   -delete`; `: > <snap>/etc/machine-id`; one bounded scan `find <trees>
+   -type f -size -1048576c -print0 | timeout --kill-after=10 180 xargs -0
+   grep -lZ -e 'PRIVATE KEY-----'`, then `rm -f` each listed file. A scan that
+   times out stops the run before boot.
+6. Prepare: `timeout … useradd --root <snap> --create-home --shell
+   /bin/bash gs`; capture `gs`'s uid from `<snap>/etc/passwd`; `mkdir -p
    <snap>/var/lib/systemd/linger` + `: > …/gs`; `install -m 0755 -o root -g
    root <state>/gimbal-session <snap>/usr/bin/gimbal-session`; `install -m
    0644` every unit from `<state>/units/` into `<snap>/usr/lib/systemd/user/`;
    `: > <snap>/etc/gimbal-session/selftest-allowed`; write the fixtures and
    `gimbal-selftest-stub.service` with `cat` heredocs; delete every symlink
    under `<snap>/etc/systemd/system/*.wants` and `*.requires`; `ln -sfn
-   /dev/null` for each masked unit; `chown -R <gs-uid>:<gs-uid>
+   /dev/null` for each masked unit; `timeout … chown -R <gs-uid>:<gs-uid>
    <snap>/home/gs`.
 7. Render node: `readlink -f /dev/dri/by-path/pci-0000:11:00.0-render`;
    `systemd-nspawn … --bind=<node> --property="DeviceAllow=<node> rw"`; then,
@@ -259,14 +272,18 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
    with `machinectl show` and a `timeout … systemd-run --machine=… /bin/true`
    probe; create the second session and both selftest runs via
    `timeout … systemd-run --machine=… --property=PAMName=login --wait
-   --pipe`, each piped through `head -c <cap>`.
+   --pipe`, each piped through `head -c <cap>`; before the second run, stop a
+   leftover `gimbal-selftest-1.service` from a timed-out first run with a
+   `timeout`-wrapped `systemctl --machine=… stop`, and log it.
 9. Captures, all through capped `--pipe`: `loginctl list-sessions`;
    `loginctl show-session <id> --property=Type --property=Class
-   --property=State` for every session found; `systemctl list-units
-   --state=running`. The exit code is `PIPESTATUS[0]` and is written next to
-   the capture. All captures live in `<state>`. The selftest's own session is
-   recorded by its test 1 output (`selftest-*.out`); the external `loginctl`
-   capture covers the second session the script creates.
+   --property=State` for every session found; `systemctl --user
+   --machine=gs@<machine> list-units --state=running` for `gs`'s user manager;
+   `systemctl list-units --state=running` for the system manager. The exit
+   code is `PIPESTATUS[0]` and is written next to the capture. All captures
+   live in `<state>`. The selftest's own session is recorded by its test 1
+   output (`selftest-*.out`); the external `loginctl` capture covers the
+   second session the script creates.
 10. Results: `setpriv --reuid=kyle --regid=kyle --init-groups -- tee --
     <out>/<name>` from the root-private captures. A symlink at the
     destination can only reach a file Kyle can already write.
