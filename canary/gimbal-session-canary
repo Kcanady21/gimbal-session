@@ -1183,6 +1183,8 @@ install_pending_apt() {
         -o "Dir::Cache::archives=$DOWNLOAD_DIR" \
         -o Dir::Cache::pkgcache= \
         -o Dir::Cache::srcpkgcache= \
+        -o Dir::State::extended_states="$DOWNLOAD_DIR/extended_states" \
+        -o Dir::Log="$DOWNLOAD_DIR" \
         -o APT::Sandbox::User=root \
         -y --with-new-pkgs upgrade >> "$LOG_FILE" 2>&1; then
         die "apt-get --download-only failed"

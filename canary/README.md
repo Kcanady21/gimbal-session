@@ -356,8 +356,11 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
 2. `apt-get --download-only -o Debug::NoLocking=1 -o
    Dir::Cache::archives=/var/tmp/gimbal-canary-debs-<stamp>
    -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+   -o Dir::State::extended_states=<dir>/extended_states -o Dir::Log=<dir>
    -o APT::Sandbox::User=root --with-new-pkgs upgrade`. No `apt-get update`,
-   no host cache. The sandbox user is root because the download directory is
+   no host cache, and apt's history/term logs and extended_states also go to
+   the private directory, so the host's `/var/log/apt` and
+   `/var/lib/apt/extended_states` are untouched. The sandbox user is root because the download directory is
    root-private 0700; apt's default `_apt` user could not write to it.
 3. The `.deb` files are copied into the snapshot's
    `/var/cache/apt/archives/`; `systemd-nspawn -D <snap> --machine=<machine>
