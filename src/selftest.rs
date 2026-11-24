@@ -1165,12 +1165,7 @@ fn autostart_diagnostics(uid: u32, unit: &str) -> String {
     }
     for args in [
         vec!["cat", unit],
-        vec![
-            "show",
-            unit,
-            "-p",
-            "Id,LoadState,LoadError,ActiveState",
-        ],
+        vec!["show", unit, "-p", "Id,LoadState,LoadError,ActiveState"],
         vec![
             "show",
             AUTOSTART_TARGET,

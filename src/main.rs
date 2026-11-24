@@ -261,10 +261,17 @@ fn cmd_start() -> ExitCode {
     // the target above. Wants= keeps a failure non-fatal: the session is
     // already ready, so only the state is logged.
     match manager.unit_active_state(AUTOSTART_TARGET) {
-        Ok(state) if state == "failed" => logging::warn(&format!(
-            "{AUTOSTART_TARGET} failed; the session is ready anyway"
-        )),
-        Ok(state) => logging::info(&format!("{AUTOSTART_TARGET}: {state}")),
+        Ok(state) => {
+            // An inactive target with a queued job is still starting, not a
+            // failure (review N1).
+            let job = manager.unit_job_id(AUTOSTART_TARGET).unwrap_or(None);
+            let (warning, line) = autostart_line(&state, job);
+            if warning {
+                logging::warn(&line);
+            } else {
+                logging::info(&line);
+            }
+        }
         Err(err) => logging::warn(&format!(
             "cannot read {AUTOSTART_TARGET} state: {err}; the session is ready anyway"
         )),
@@ -299,6 +306,34 @@ fn cmd_start() -> ExitCode {
         logging::warn(&format!("teardown failed: {err}"));
     }
     ExitCode::SUCCESS
+}
+
+/// How the start log reports `xdg-desktop-autostart.target` (review N1).
+///
+/// A target reads `inactive` until its start job finishes. With the job still
+/// queued behind `graphical-session.target` and the autostart entry, that is
+/// `starting`, not a failure. Only a failed state, or `inactive` with no job
+/// at all, is worth a warning.
+fn autostart_line(state: &str, job: Option<u32>) -> (bool, String) {
+    match state {
+        "failed" => (
+            true,
+            format!("{AUTOSTART_TARGET} failed; the session is ready anyway"),
+        ),
+        "inactive" => match job {
+            Some(job) => (
+                false,
+                format!("{AUTOSTART_TARGET}: starting (job {job} queued)"),
+            ),
+            None => (
+                true,
+                format!(
+                    "{AUTOSTART_TARGET}: inactive with no queued job; the session is ready anyway"
+                ),
+            ),
+        },
+        _ => (false, format!("{AUTOSTART_TARGET}: {state}")),
+    }
 }
 
 fn start_watcher(manager: &units::Manager, start_pid: i32) -> Result<String, String> {
@@ -1128,4 +1163,37 @@ fn cmd_status() -> ExitCode {
     println!("compositor: {}", cfg.compositor_path.display());
     println!("fallback: {}", cfg.fallback_path.display());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_inactive_with_a_queued_job_is_starting() {
+        assert_eq!(
+            autostart_line("inactive", Some(7)),
+            (
+                false,
+                format!("{AUTOSTART_TARGET}: starting (job 7 queued)")
+            )
+        );
+    }
+
+    #[test]
+    fn autostart_inactive_without_a_job_is_a_warning() {
+        let (warning, line) = autostart_line("inactive", None);
+        assert!(warning);
+        assert!(line.contains("no queued job"), "{line}");
+    }
+
+    #[test]
+    fn autostart_failed_is_a_warning_and_active_is_not() {
+        assert!(autostart_line("failed", None).0);
+        assert!(autostart_line("failed", Some(9)).0);
+        assert_eq!(
+            autostart_line("active", None),
+            (false, format!("{AUTOSTART_TARGET}: active"))
+        );
+    }
 }

@@ -349,6 +349,32 @@ impl Manager {
         self.property(&unit, iface, property_name)
     }
 
+    /// The unit's queued or running job id, or `None` when it has no job.
+    ///
+    /// `Job` is `(uo)` on the generic Unit interface, and job id 0 means no
+    /// job (review N1). A target that is `inactive` because its start job is
+    /// still queued behind another unit is not a failure.
+    pub fn unit_job_id(&self, name: &str) -> Result<Option<u32>, String> {
+        let Some(unit) = self.unit_object_opt(name)? else {
+            return Ok(None);
+        };
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            unit,
+            Some(PROPERTIES),
+            "Get",
+            &(UNIT_IFACE, "Job"),
+        ))
+        .map_err(|e| format!("Get {UNIT_IFACE}.Job: {e}"))?;
+        let value: OwnedVariant = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Get Job reply: {e}"))?;
+        let (id, _path) =
+            <(u32, OwnedObjectPath)>::try_from(value).map_err(|e| format!("Get Job type: {e}"))?;
+        Ok(if id == 0 { None } else { Some(id) })
+    }
+
     /// Read one `t`-typed property from a loaded unit's own interface.
     pub fn unit_property_u64(
         &self,
@@ -786,7 +812,10 @@ mod tests {
 
     #[test]
     fn cgroup_properties_use_the_per_type_interface() {
-        assert_eq!(cgroup_interface("gimbal-mango.service").unwrap(), SERVICE_IFACE);
+        assert_eq!(
+            cgroup_interface("gimbal-mango.service").unwrap(),
+            SERVICE_IFACE
+        );
         assert_eq!(
             cgroup_interface("app-gimbal-sleeper-1234.scope").unwrap(),
             SCOPE_IFACE
