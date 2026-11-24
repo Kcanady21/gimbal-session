@@ -210,6 +210,26 @@ impl Manager {
         outcome
     }
 
+    /// Load a unit into the manager without starting it, returning its object
+    /// path. `GetUnit` only returns units systemd already has in memory, and
+    /// an inactive unit may be collected again immediately; read properties
+    /// through the returned path instead of a second `GetUnit`.
+    pub fn load_unit(&self, name: &str) -> Result<String, String> {
+        match self.call(SYSTEMD_PATH, MANAGER, "LoadUnit", &(name,)) {
+            Ok(reply) => {
+                let path: OwnedObjectPath = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|err| format!("LoadUnit {name} reply: {err}"))?;
+                Ok(path.to_string())
+            }
+            Err(err) if is_no_such_unit(&err) => {
+                Err(format!("LoadUnit {name}: unit is not loaded"))
+            }
+            Err(err) => Err(format!("LoadUnit {name}: {err}")),
+        }
+    }
+
     /// Start a unit and wait until it reports `active`.
     pub fn start_unit(&self, name: &str) -> Result<(), String> {
         let mut stream = self.job_stream()?;
@@ -349,13 +369,13 @@ impl Manager {
         self.property(&unit, iface, property_name)
     }
 
-    /// The unit's `Requisite=` dependencies. Used by contract test 5 to prove
-    /// the shipped portal drop-in was loaded.
-    pub fn unit_requisite(&self, name: &str) -> Result<Vec<String>, String> {
-        let unit = self
-            .unit_object_opt(name)?
-            .ok_or_else(|| format!("{name} is not loaded"))?;
-        self.property_strings(&unit, UNIT_IFACE, "Requisite")
+    /// The unit's `Requisite=` dependencies, read through an object path
+    /// already returned by `load_unit`. The unit may be inactive and therefore
+    /// eligible for systemd's garbage collection; a path from `LoadUnit` is
+    /// still the right object to ask. Used by contract test 5 to prove the
+    /// shipped portal drop-in was loaded.
+    pub fn unit_requisite_at(&self, path: &str) -> Result<Vec<String>, String> {
+        self.property_strings(path, UNIT_IFACE, "Requisite")
     }
 
     /// The unit's queued or running job id, or `None` when it has no job.

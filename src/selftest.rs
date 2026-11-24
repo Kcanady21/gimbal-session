@@ -587,10 +587,15 @@ fn test_target_graph() -> Result<(), String> {
     // installs a stub unit with the same name when the real portal is absent,
     // so the drop-in is always measured.
     let portal_stub = Path::new(PORTAL_STUB_MARKER).is_file();
+    // Load the unit and read Requisite through the returned object path.
+    // GetUnit only sees units systemd already has in memory, and a start
+    // refused by Requisite leaves an inactive unit that systemd collects
+    // again (observed in the S4 canary).
+    let portal_object = manager.load_unit(PORTAL_UNIT)?;
+    let requisite = manager.unit_requisite_at(&portal_object)?;
     let started = Instant::now();
     let portal_start = manager.start_unit(PORTAL_UNIT);
     let portal_ms = started.elapsed().as_millis();
-    let requisite = manager.unit_requisite(PORTAL_UNIT)?;
     if portal_start.is_ok() {
         let _ = manager.stop_unit(PORTAL_UNIT);
         return Err(format!(
