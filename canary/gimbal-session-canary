@@ -8,7 +8,8 @@
 # rule. Read canary/README.md before changing it.
 #
 # It deliberately ignores the caller's environment (no $HOME, $XDG_*, or
-# $GIMBAL_* is read) and accepts only three arguments: run | cleanup | status.
+# $GIMBAL_* is read) and accepts only five fixed arguments:
+# run | run-apt | run-mango | cleanup | status.
 #
 # Everything it does as root is limited to:
 #   - /var/lib/machines/gimbal-canary-* (the snapshot)
@@ -17,6 +18,10 @@
 #     selftest captures, and the copies of the inputs read as kyle)
 #   - /tmp/gimbal-s1-canary/<stamp>/ (results; the directory is chowned to
 #     kyle and every file in it is written as kyle, never by root)
+#   - /var/tmp/gimbal-canary-debs-<stamp>/ (run-apt's downloaded packages,
+#     root-private, deleted on every exit path)
+#   - /var/lib/gimbal-session/runs/<stamp>/ (the run record; root-owned, the
+#     only persistent host write, newest 20 kept)
 #   - the systemd-nspawn machine registration for gimbal-canary-*
 
 set -euo pipefail
@@ -35,13 +40,24 @@ readonly STATE_DIR="/run/gimbal-session-canary"
 readonly RESULTS_ROOT="/tmp/gimbal-s1-canary"
 readonly INPUT_BIN="$STATE_DIR/gimbal-session"
 readonly INPUT_UNITS="$STATE_DIR/units"
+readonly INPUT_MANIFEST="$STATE_DIR/compat.toml"
+readonly INPUT_DESKTOP="$STATE_DIR/gimbal.desktop"
+readonly RUNS_ROOT="/var/lib/gimbal-session"
+readonly RUNS_DIR="$RUNS_ROOT/runs"
+readonly DOWNLOAD_PREFIX="/var/tmp/gimbal-canary-debs-"
+readonly MAX_RUNS=20
 readonly LOG_FILE="$STATE_DIR/canary.log"
 readonly ACL_FILE="$STATE_DIR/acl-uid"
 readonly RENDER_BY_PATH="/dev/dri/by-path/pci-0000:11:00.0-render"
 readonly MAX_BINARY_SIZE=$((64 * 1024 * 1024))
 readonly MAX_UNIT_SIZE=$((64 * 1024))
 readonly MAX_RESULT_SIZE=$((8 * 1024 * 1024))
-readonly TIME_LIMIT=900
+readonly MAX_MANGO_SIZE=$((64 * 1024 * 1024))
+readonly MAX_MANIFEST_SIZE=$((1024 * 1024))
+readonly MAX_DESKTOP_SIZE=$((64 * 1024))
+# run-apt gets 1800 s until Part B's measurements replace this; run and
+# run-mango keep 900 s.
+TIME_LIMIT=900
 
 STAMP=""
 SNAP=""
@@ -54,6 +70,10 @@ GS_UID=""
 WATCHDOG_PID=""
 KYLE_HOME=""
 FINISHED=0
+DOWNLOAD_DIR=""
+MANGO_INPUT=""
+MANGO_SHA=""
+STARTED_AT=""
 
 # --- logging ---------------------------------------------------------------
 
@@ -72,15 +92,18 @@ die() {
 # --- arguments -------------------------------------------------------------
 
 usage() {
-    printf 'usage: %s run | cleanup | status\n' "$0" >&2
+    printf 'usage: %s run | run-apt | run-mango | cleanup | status\n' "$0" >&2
     exit 2
 }
 
 [ "$#" -eq 1 ] || usage
 case "$1" in
-    run | cleanup | status) ACTION="$1" ;;
+    run | run-apt | run-mango | cleanup | status) ACTION="$1" ;;
     *) usage ;;
 esac
+if [ "$ACTION" = "run-apt" ]; then
+    TIME_LIMIT=1800
+fi
 
 # --- small helpers ---------------------------------------------------------
 
@@ -207,7 +230,45 @@ show_status() {
             printf 'results: %s\n' "$path"
         done < <(find "$RESULTS_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort)
     fi
-    [ "$found" -eq 1 ] || printf 'no canary machines, snapshots or results\n'
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        found=1
+        printf 'download: %s\n' "$path"
+    done < <(download_dirs)
+    if [ -d "$RUNS_DIR" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            found=1
+            printf 'run record: %s\n' "$path"
+        done < <(find "$RUNS_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort)
+    fi
+    [ "$found" -eq 1 ] || printf 'no canary machines, snapshots, results, downloads or run records\n'
+}
+
+# The results store is the only place a run leaves something behind. It is
+# root-owned and root-written; check-update trusts only those.
+download_dirs() {
+    [ -d /var/tmp ] || return 0
+    find /var/tmp -mindepth 1 -maxdepth 1 -type d -name 'gimbal-canary-debs-*' 2>/dev/null
+}
+
+remove_download_dir() {
+    local dir=$1
+    case "$dir" in
+        "$DOWNLOAD_PREFIX"*) ;;
+        *) log "refusing to remove non-canary download path: $dir"; return 1 ;;
+    esac
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+    rm -rf -- "$dir"
+    log "removed download directory $dir"
+}
+
+remove_all_download_dirs() {
+    local dir
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        remove_download_dir "$dir" || true
+    done < <(download_dirs)
 }
 
 # --- cleanup ---------------------------------------------------------------
@@ -322,6 +383,9 @@ cleanup_all() {
         fi
     fi
     remove_acl || true
+    if [ -n "$DOWNLOAD_DIR" ]; then
+        remove_download_dir "$DOWNLOAD_DIR" || true
+    fi
     if [ -n "$SNAP" ]; then
         delete_snapshot "$SNAP" || true
     fi
@@ -348,6 +412,7 @@ cleanup_command() {
         [ -n "$path" ] || continue
         delete_snapshot "$path" || true
     done < <(snapshot_paths)
+    remove_all_download_dirs
     log "cleanup: done"
     if [ -z "$(machine_names)" ] && ! snapshot_present; then
         log "verified: no gimbal-canary machine or snapshot is left"
@@ -358,6 +423,29 @@ cleanup_command() {
 }
 
 # --- run -------------------------------------------------------------------
+
+# Read one fixed input as kyle, with the same bounded copy the binary uses.
+read_as_kyle() {
+    local src=$1 dest=$2 cap=$3 label=$4 size
+    if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        test -f "$src"; then
+        die "missing $label: $src"
+    fi
+    if setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        test -L "$src"; then
+        die "$label is a symlink: $src"
+    fi
+    rm -f -- "$dest"
+    if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        head -c "$((cap + 1))" -- "$src" > "$dest"; then
+        die "cannot read $label as $KYLE_USER"
+    fi
+    size="$(stat -c %s "$dest")"
+    if [ "$size" -le 0 ] || [ "$size" -gt "$cap" ]; then
+        die "bad $label size: $size"
+    fi
+    chmod 0600 "$dest"
+}
 
 read_inputs() {
     KYLE_HOME="$(kyle_home)"
@@ -440,7 +528,14 @@ read_inputs() {
         session.slice.d/50-gimbal-session.conf; do
         [ -f "$INPUT_UNITS/$name" ] || die "missing required unit: $name"
     done
-    log "inputs: copied the binary, $(printf '%s\n' "$names" | wc -l) unit(s) and $(printf '%s\n' "$dropin_names" | grep -c . || true) drop-in(s) as $KYLE_USER"
+    read_as_kyle \
+        "$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/data/compat.toml" \
+        "$INPUT_MANIFEST" "$MAX_MANIFEST_SIZE" "the tested-version manifest"
+    read_as_kyle \
+        "$KYLE_HOME/Documents/03.) Code-Projects/gimbal-session/data/wayland-sessions/gimbal.desktop" \
+        "$INPUT_DESKTOP" "$MAX_DESKTOP_SIZE" "the Gimbal session entry"
+
+    log "inputs: copied the binary, $(printf '%s\n' "$names" | wc -l) unit(s), $(printf '%s\n' "$dropin_names" | grep -c . || true) drop-in(s), the manifest and the session entry as $KYLE_USER"
 }
 
 take_lock() {
@@ -674,6 +769,14 @@ prepare_snapshot() {
     chmod 0644 "$root/etc/gimbal-session/selftest-allowed"
     log "created /etc/gimbal-session/selftest-allowed"
 
+    install -d -m 0755 -o root -g root "$root/usr/share/gimbal-session"
+    install -m 0644 -o root -g root "$INPUT_MANIFEST" \
+        "$root/usr/share/gimbal-session/compat.toml"
+    install -d -m 0755 -o root -g root "$root/usr/share/wayland-sessions"
+    install -m 0644 -o root -g root "$INPUT_DESKTOP" \
+        "$root/usr/share/wayland-sessions/gimbal.desktop"
+    log "installed the manifest and /usr/share/wayland-sessions/gimbal.desktop"
+
     install_selftest_files "$root"
     mask_units "$root"
 
@@ -788,7 +891,7 @@ mask_units() {
     # Fixed names that always make no sense in a container, plus the host
     # units r1 named.
     for unit in \
-        greetd.service display-manager.service gdm.service gdm3.service \
+        display-manager.service gdm.service gdm3.service \
         sddm.service lightdm.service ollama.service ollama.socket \
         docker.service docker.socket containerd.service sunshine.service \
         NetworkManager.service NetworkManager-wait-online.service \
@@ -819,12 +922,24 @@ mask_units() {
                 *ollama* | *docker* | *sunshine* | *comfy* | *llama* | \
                     *gdm* | *sddm* | *lightdm* | *greetd* | *cups* | \
                     *avahi* | *cloud-init* | *tailscale* | *forticlient*)
+                    # greetd.service stays loaded so contract test 10 can read
+                    # its ExecStart; a failed condition keeps it from starting.
+                    if [ "$name" = "greetd.service" ]; then
+                        continue
+                    fi
                     ln -sfn /dev/null "$mask_dir/$name"
                     ;;
             esac
         done < <(find "$dir" -maxdepth 1 -type f \
             \( -name '*.service' -o -name '*.socket' -o -name '*.timer' \) 2>/dev/null)
     done
+    install -d -m 0755 -o root -g root "$mask_dir/greetd.service.d"
+    cat > "$mask_dir/greetd.service.d/99-canary.conf" <<'CONF'
+[Unit]
+ConditionPathExists=/etc/gimbal-session/canary-never-start-greetd
+CONF
+    chmod 0644 "$mask_dir/greetd.service.d/99-canary.conf"
+    log "kept greetd.service loadable for contract test 10 and made it skip at start"
     log "removed host enablement symlinks and masked the display, AI, VPN and update units"
 }
 
@@ -916,6 +1031,259 @@ capture_pipe() {
         head -c "$MAX_RESULT_SIZE" > "$STATE_DIR/$label" ||
         rc=${PIPESTATUS[0]}
     printf '%s\n' "$rc" > "$STATE_DIR/$label.exit"
+}
+
+# --- run records ------------------------------------------------------------
+
+ensure_root_dir() {
+    local dir=$1
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        [ -d "$dir" ] && [ ! -L "$dir" ] ||
+            die "$dir is not a real directory"
+        [ "$(stat -c %u:%a "$dir")" = "0:755" ] ||
+            die "$dir must be root-owned mode 0755"
+    else
+        install -d -m 0755 -o root -g root "$dir" ||
+            die "cannot create $dir"
+    fi
+}
+
+ensure_runs_dir() {
+    ensure_root_dir "$RUNS_ROOT"
+    ensure_root_dir "$RUNS_DIR"
+}
+
+prune_runs() {
+    local -a ids=()
+    local count excess i
+    mapfile -t ids < <(find "$RUNS_DIR" -mindepth 1 -maxdepth 1 -type d \
+        ! -name '.*' -printf '%f\n' | sort)
+    count=${#ids[@]}
+    excess=$((count - MAX_RUNS))
+    for ((i = 0; i < excess; i++)); do
+        rm -rf -- "${RUNS_DIR:?}/${ids[$i]}"
+        log "pruned run record ${ids[$i]} (keeping the newest $MAX_RUNS)"
+    done
+    # A crash can leave a half-built sibling temp directory; it is not a run.
+    find "$RUNS_DIR" -mindepth 1 -maxdepth 1 -type d -name '.tmp-*' \
+        -exec rm -rf -- {} + 2>/dev/null || true
+}
+
+write_run_record() {
+    local result=$1 dir tmp file
+    ensure_runs_dir
+    dir="$RUNS_DIR/$STAMP"
+    [ ! -e "$dir" ] || die "run record already exists: $dir"
+    tmp="$RUNS_DIR/.tmp-$STAMP-$$"
+    rm -rf -- "$tmp"
+    mkdir -m 0755 -- "$tmp" || die "cannot create $tmp"
+    printf '%s\n' "$result" > "$tmp/result"
+    printf '%s\n' "$ACTION" > "$tmp/mode"
+    printf '%s\n' "$STARTED_AT" > "$tmp/started"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$tmp/finished"
+    if [ -f "$STATE_DIR/packages.txt" ]; then
+        cp -- "$STATE_DIR/packages.txt" "$tmp/packages.txt"
+    else
+        die "no packages.txt to put in the run record"
+    fi
+    if [ "$ACTION" = "run-mango" ]; then
+        [ -n "$MANGO_SHA" ] || die "no Mango sha256 for the run record"
+        printf '%s\n' "$MANGO_SHA" > "$tmp/mango.sha256"
+    fi
+    : > "$tmp/failed-tests.txt"
+    for file in "$STATE_DIR"/selftest-*.out; do
+        [ -f "$file" ] || continue
+        grep '^FAIL ' "$file" >> "$tmp/failed-tests.txt" 2>/dev/null || true
+    done
+    find "$tmp" -mindepth 1 -maxdepth 1 -type f -exec chmod 0644 {} +
+    mv -- "$tmp" "$dir" || die "cannot publish run record $dir"
+    log "run record $dir: $result"
+    prune_runs
+}
+
+# --- run-apt ----------------------------------------------------------------
+
+compute_pending_apt() {
+    local sim="$STATE_DIR/apt-simulate.txt"
+    local line rest name arch old new inside native
+    native="$(dpkg --print-architecture)"
+    log "computing the pending apt set (same simulate as gimbal)"
+    timeout --kill-after=10 60 apt-get -s -o Debug::NoLocking=1 \
+        --with-new-pkgs upgrade > "$sim" 2>> "$LOG_FILE" ||
+        die "apt-get simulate failed"
+    : > "$STATE_DIR/pending-apt.txt"
+    : > "$STATE_DIR/kernels.txt"
+    while IFS= read -r line; do
+        case "$line" in
+            "Inst "*) ;;
+            *) continue ;;
+        esac
+        rest="${line#Inst }"
+        name="${rest%% *}"
+        rest="${rest#* }"
+        arch=""
+        if [[ $name == *:* ]]; then
+            arch="${name#*:}"
+            name="${name%%:*}"
+        fi
+        old="-"
+        if [[ $rest == \[* ]]; then
+            old="${rest#\[}"
+            old="${old%%\]*}"
+            rest="${rest#*\]}"
+            rest="${rest# }"
+        fi
+        case "$rest" in
+            "("*")")
+                inside="${rest#(}"
+                inside="${inside%)}"
+                ;;
+            *) die "cannot parse apt's Inst line: $line" ;;
+        esac
+        new="${inside%% *}"
+        if [ -z "$arch" ] && [[ $inside =~ \[([^][]*)\]$ ]]; then
+            arch="${BASH_REMATCH[1]}"
+        fi
+        [ -n "$arch" ] || arch="$native"
+        if [[ $name =~ ^linux-(image|headers|modules)- ]]; then
+            printf '%s\n' "$name" >> "$STATE_DIR/kernels.txt"
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$name" "$arch" "$old" "$new" \
+            >> "$STATE_DIR/pending-apt.txt"
+    done < "$sim"
+    log "pending apt set (name arch old new):"
+    while IFS=$'\t' read -r name arch old new; do
+        [ -n "$name" ] || continue
+        log "  $name $arch $old $new"
+    done < "$STATE_DIR/pending-apt.txt"
+    chmod 0600 "$STATE_DIR/pending-apt.txt" "$STATE_DIR/kernels.txt"
+}
+
+nspawn_run() {
+    local limit=$1
+    shift
+    timeout --kill-after=10 "$limit" systemd-nspawn -D "$SNAP" \
+        --machine="$MACHINE" \
+        --private-users=pick \
+        --private-users-ownership=auto \
+        --private-network \
+        --pipe "$@"
+}
+
+install_pending_apt() {
+    local count name
+    DOWNLOAD_DIR="${DOWNLOAD_PREFIX}${STAMP}"
+    install -d -m 0700 -o root -g root "$DOWNLOAD_DIR" ||
+        die "cannot create $DOWNLOAD_DIR"
+    log "downloading the pending set into $DOWNLOAD_DIR"
+    # Debug::NoLocking=1 keeps apt away from the host's dpkg lock; the private
+    # archive directory keeps the host's cache untouched. No apt-get update.
+    if ! timeout --kill-after=10 900 apt-get --download-only \
+        -o Debug::NoLocking=1 \
+        -o "Dir::Cache::archives=$DOWNLOAD_DIR" \
+        -o Dir::Cache::pkgcache= \
+        -o Dir::Cache::srcpkgcache= \
+        -y --with-new-pkgs upgrade >> "$LOG_FILE" 2>&1; then
+        die "apt-get --download-only failed"
+    fi
+    count="$(find "$DOWNLOAD_DIR" -maxdepth 1 -type f -name '*.deb' | wc -l)"
+    log "downloaded $count .deb file(s)"
+    [ "$count" -gt 0 ] || return 0
+
+    install -d -m 0755 -o root -g root \
+        "$SNAP/var/cache/apt/archives" "$SNAP/var/cache/apt/archives/partial"
+    cp -- "$DOWNLOAD_DIR"/*.deb "$SNAP/var/cache/apt/archives/" ||
+        die "cannot copy the .deb files into the snapshot"
+
+    if [ -s "$STATE_DIR/kernels.txt" ]; then
+        local -a holds=()
+        mapfile -t holds < "$STATE_DIR/kernels.txt"
+        log "holding kernel packages inside the snapshot: ${holds[*]}"
+        nspawn_run 120 /usr/bin/apt-mark hold "${holds[@]}" \
+            >> "$LOG_FILE" 2>&1 || die "apt-mark hold failed in the snapshot"
+    fi
+
+    log "installing the pending set offline inside the snapshot"
+    nspawn_run 900 --setenv=DEBIAN_FRONTEND=noninteractive \
+        /usr/bin/apt-get --no-download --with-new-pkgs upgrade -y \
+        >> "$LOG_FILE" 2>&1 || die "apt-get upgrade failed in the snapshot"
+}
+
+# --- run-mango --------------------------------------------------------------
+
+read_mango_input() {
+    local name src dest size magic
+    MANGO_INPUT="$KYLE_HOME/.local/state/gimbal-session/canary-input/mango"
+    MANGO_SHA=""
+    rm -rf -- "$STATE_DIR/mango-input"
+    mkdir -m 0700 -- "$STATE_DIR/mango-input"
+    if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        test -d "$MANGO_INPUT"; then
+        die "missing Mango staging directory: $MANGO_INPUT"
+    fi
+    if setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+        test -L "$MANGO_INPUT"; then
+        die "Mango staging directory is a symlink"
+    fi
+    for name in mango mmsg mangonag; do
+        src="$MANGO_INPUT/$name"
+        dest="$STATE_DIR/mango-input/$name"
+        if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            test -e "$src"; then
+            [ "$name" = "mango" ] && die "missing staged mango"
+            continue
+        fi
+        if setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            test -L "$src"; then
+            die "staged $name is a symlink"
+        fi
+        if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            test -f "$src"; then
+            die "staged $name is not a regular file"
+        fi
+        if ! setpriv --reuid="$KYLE_USER" --regid="$KYLE_USER" --init-groups -- \
+            head -c "$((MAX_MANGO_SIZE + 1))" -- "$src" > "$dest"; then
+            die "cannot read staged $name as $KYLE_USER"
+        fi
+        size="$(stat -c %s "$dest")"
+        if [ "$size" -le 0 ] || [ "$size" -gt "$MAX_MANGO_SIZE" ]; then
+            die "bad staged size for $name: $size"
+        fi
+        magic="$(head -c 4 -- "$dest" | od -An -tx1 | tr -d ' \n')"
+        if [ "$magic" != "7f454c46" ]; then
+            die "staged $name is not an ELF file"
+        fi
+        chmod 0600 "$dest"
+        log "mango input $name sha256 $(sha256sum "$dest" | awk '{print $1}')"
+        if [ "$name" = "mango" ]; then
+            MANGO_SHA="$(sha256sum "$dest" | awk '{print $1}')"
+        fi
+    done
+    [ -n "$MANGO_SHA" ] || die "no Mango sha256"
+}
+
+install_staged_mango() {
+    local name src
+    for name in mango mmsg mangonag; do
+        src="$STATE_DIR/mango-input/$name"
+        [ -f "$src" ] || continue
+        install -m 0755 -o root -g root "$src" "$SNAP/usr/bin/$name" ||
+            die "cannot install $name into the snapshot"
+    done
+    printf '%s\n' "$MANGO_SHA" > "$STATE_DIR/mango.sha256"
+    chmod 0600 "$STATE_DIR/mango.sha256"
+    log "installed the staged Mango build into the snapshot"
+}
+
+capture_packages() {
+    local dest=$1
+    # shellcheck disable=SC2016  # dpkg-query's ${...} fields, not shell.
+    if ! timeout --kill-after=10 60 dpkg-query \
+        --admindir="$SNAP/var/lib/dpkg" \
+        -W -f '${Package}\t${Architecture}\t${Version}\n' > "$dest" 2>> "$LOG_FILE"; then
+        die "cannot read the snapshot's package list"
+    fi
+    chmod 0600 "$dest"
 }
 
 run_selftests() {
@@ -1045,12 +1413,18 @@ run_command() {
     init_state
     # Drop captures left by a crashed run so we never copy stale results.
     rm -f -- "$STATE_DIR"/*.out "$STATE_DIR"/*.exit "$STATE_DIR"/*.txt \
-        "$STATE_DIR"/private-keys.list
+        "$STATE_DIR"/*.sha256 "$STATE_DIR"/private-keys.list
     start_watchdog
     trap cleanup_all EXIT
     trap on_signal INT TERM HUP
 
+    STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    log "mode $ACTION starting at $STARTED_AT"
+
     read_inputs
+    if [ "$ACTION" = "run-mango" ]; then
+        read_mango_input
+    fi
 
     # Leftovers from an earlier crashed run are removed up front.
     cleanup_command_quiet
@@ -1059,12 +1433,34 @@ run_command() {
     create_snapshot
     scrub_snapshot
     prepare_snapshot
+    capture_packages "$STATE_DIR/packages-before.txt"
+
+    case "$ACTION" in
+        run-apt)
+            compute_pending_apt
+            install_pending_apt
+            ;;
+        run-mango)
+            install_staged_mango
+            ;;
+        run) ;;
+    esac
+    capture_packages "$STATE_DIR/packages.txt"
+
     boot_container
     setup_render_acl
 
-    local result=0
+    local result=0 record
     run_selftests || result=1
     copy_results || result=1
+    if [ "$result" -eq 0 ]; then
+        record="passed"
+    else
+        record="failed"
+    fi
+    # The record is written even when the selftest failed: it is what
+    # check-update reads to name the failed tests.
+    write_run_record "$record" || result=1
 
     cleanup_all
     trap - EXIT INT TERM HUP
@@ -1072,11 +1468,15 @@ run_command() {
         log "ERROR: leftovers remain after cleanup"
         exit 1
     fi
+    if [ -d "$DOWNLOAD_DIR" ]; then
+        log "ERROR: the download directory is still present"
+        exit 1
+    fi
     if [ "$result" -eq 0 ]; then
-        log "canary run passed: both selftest runs exited 0"
+        log "canary run passed ($ACTION): both selftest runs exited 0"
         exit 0
     fi
-    log "canary run failed: see $RESULTS"
+    log "canary run failed ($ACTION): see $RESULTS and $RUNS_DIR"
     exit 1
 }
 
@@ -1093,6 +1493,7 @@ cleanup_command_quiet() {
         [ -n "$path" ] || continue
         delete_snapshot "$path" || true
     done < <(snapshot_paths)
+    remove_all_download_dirs
 }
 
 # --- dispatch --------------------------------------------------------------
@@ -1104,7 +1505,7 @@ case "$ACTION" in
     cleanup)
         cleanup_command
         ;;
-    run)
+    run | run-apt | run-mango)
         run_command
         ;;
 esac

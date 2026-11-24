@@ -6,27 +6,29 @@ without touching Kyle's running desktop. It:
 1. takes a writable btrfs snapshot of `/` at
    `/var/lib/machines/gimbal-canary-<timestamp>`;
 2. scrubs credentials from the snapshot;
-3. prepares a test user `gs`, installs the release binary, the user units and
-   their slice drop-ins (read as Kyle, from root-private copies), and masks
-   services that make no sense in a container;
+3. prepares a test user `gs`, installs the release binary, the user units,
+   their slice drop-ins, `data/compat.toml` and the Gimbal session entry (all
+   read as Kyle, from root-private copies), and masks services that make no
+   sense in a container;
 4. boots that snapshot with `systemd-nspawn`, using a picked private UID range
    and a private network. The only host path bound in is the render node;
 5. runs `gimbal-session selftest` **twice in a row** as `gs` in a real logind
    session, capping every `systemd-run --pipe` output on the host;
-6. copies the captures, as Kyle, into `/tmp/gimbal-s1-canary/<timestamp>/`;
-7. deletes the container and the snapshot, and verifies nothing named
+6. writes a root-owned run record under `/var/lib/gimbal-session/runs/`;
+7. copies the captures, as Kyle, into `/tmp/gimbal-s1-canary/<timestamp>/`;
+8. deletes the container and the snapshot, and verifies nothing named
    `gimbal-canary-*` is left.
 
-The run has a 15-minute (900 s) overall watchdog limit and exits 0 only when
-both `selftest` runs pass contract tests 1–9 (including S2's 6a–6e). The
-watchdog is a real hang detector: the per-step limits (boot, two 240 s
-selftests, the 180 s private-key scan) add up to less than that, so reaching
-it means something blocked instead of merely running slowly.
+The `run` and `run-mango` modes have a 15-minute (900 s) overall watchdog;
+`run-apt` has 30 minutes (1800 s). A run exits 0 only when both `selftest`
+runs pass contract tests 1–10 (including S2's 6a–6e and S3's 10). The watchdog
+is a real hang detector, not a budget: the per-step limits add up to less
+than it, so reaching it means something blocked.
 
-Only three arguments are accepted: `run`, `cleanup`, `status`. Anything else
-(including an extra argument) exits 2. The script reads no `$HOME`, `$XDG_*`
-or `$GIMBAL_*` from the caller: it sets `PATH`, `LC_ALL`, `LANG`, `HOME=/root`
-and `umask 0077` itself.
+Five fixed arguments are accepted: `run`, `run-apt`, `run-mango`, `cleanup`,
+`status`. Anything else (including an extra argument) exits 2. The script
+reads no `$HOME`, `$XDG_*` or `$GIMBAL_*` from the caller: it sets `PATH`,
+`LC_ALL`, `LANG`, `HOME=/root` and `umask 0077` itself.
 
 ## Install (Kyle)
 
@@ -41,11 +43,11 @@ sudo visudo -c
 `canary/sudoers` contains:
 
 ```
-kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
+kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary run-apt, /usr/local/sbin/gimbal-session-canary run-mango, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
 ```
 
 sudo-rs 0.2.13 documents that command arguments in `sudoers` "have to match
-exactly" and that `"*"` can match trailing arguments. So the three fixed
+exactly" and that `"*"` can match trailing arguments. So the five fixed
 arguments are restricted here, and the script's own argument check is a
 second line of defence. `visudo -c` is the check; if sudo-rs rejects the
 multi-command line, split it into three lines, one per argument.
@@ -64,16 +66,33 @@ sudo visudo -c
 ```sh
 sudo -n /usr/local/sbin/gimbal-session-canary status
 sudo -n /usr/local/sbin/gimbal-session-canary run
+sudo -n /usr/local/sbin/gimbal-session-canary run-apt
+sudo -n /usr/local/sbin/gimbal-session-canary run-mango
 sudo -n /usr/local/sbin/gimbal-session-canary cleanup
 ```
 
+`run-apt` and `run-mango` are normally started by
+`gimbal-session check-update`, which takes no arguments from the caller:
+
+- `run-apt` computes the pending set itself with the same simulate `gimbal`
+  uses, downloads the packages into `/var/tmp/gimbal-canary-debs-<stamp>/`
+  (root-private, never the host cache), installs them offline inside the
+  snapshot, then boots and runs the selftests.
+- `run-mango` reads the staged build from the fixed path
+  `~kyle/.local/state/gimbal-session/canary-input/mango/`, checks each file
+  (`O_NOFOLLOW`-style regular-file test, 64 MiB bound, ELF magic), installs it
+  into the snapshot's `/usr/bin`, then boots and runs the selftests.
+
 `status` changes nothing. It requires root (otherwise it could not read the
-snapshot tree reliably) and prints the machines, real btrfs subvolumes and
-result directories whose names start with the fixed prefix.
+snapshot tree reliably) and prints the machines, real btrfs subvolumes, result
+directories, download directories and run records whose names start with the
+fixed prefixes.
 
 `cleanup` terminates leftover canary machines, deletes leftover snapshots
-recursively, and removes a leftover staging directory from the old script.
-Result directories under `/tmp/gimbal-s1-canary/` are kept.
+recursively, removes every `/var/tmp/gimbal-canary-debs-*` directory, and
+removes a leftover staging directory from the old script. Result directories
+under `/tmp/gimbal-s1-canary/` are kept, and so are the run records (the newest
+20 are kept automatically).
 
 `run` starts by cleaning up old canary leftovers, so a crashed run does not
 block the next one. A `flock` on the `/var/lib/machines` directory itself
@@ -94,6 +113,12 @@ file outside the allowed paths.
   is created fresh by root, then chowned to Kyle; every file inside it is
   written by `setpriv --reuid=kyle … tee`, never by root. Root writes no file
   directly under `/tmp/gimbal-s1-canary/`;
+- `/var/tmp/gimbal-canary-debs-<timestamp>/` — root:root mode 0700, used by
+  `run-apt` for the downloaded `.deb` files. It is removed on every exit path
+  and by `cleanup`;
+- `/var/lib/gimbal-session/runs/<timestamp>/` — root:root mode 0755 with
+  root-owned 0644 files. This is the only persistent host write. Each run
+  (pass or fail, every mode) writes one; the newest 20 are kept;
 - the systemd-nspawn machine registration `gimbal-canary-*` (terminate).
 
 It never writes to the host's `/etc`, `/usr`, `/home` or running units, and
@@ -114,7 +139,18 @@ The script reads only, **as Kyle**:
 - `~/Documents/03.) Code-Projects/gimbal-session/units/*.target` and
   `*.slice`;
 - `~/Documents/03.) Code-Projects/gimbal-session/units/*.slice.d/*.conf`
-  (S2's `session.slice.d/50-gimbal-session.conf`).
+  (S2's `session.slice.d/50-gimbal-session.conf`);
+- `~/Documents/03.) Code-Projects/gimbal-session/data/compat.toml` (S3's
+  tested-version manifest, installed at
+  `/usr/share/gimbal-session/compat.toml`);
+- `~/Documents/03.) Code-Projects/gimbal-session/data/wayland-sessions/gimbal.desktop`
+  (S3's session entry, installed at
+  `/usr/share/wayland-sessions/gimbal.desktop`);
+- for `run-mango` only, `~kyle/.local/state/gimbal-session/canary-input/mango/`,
+  written by `check-update --mango` as Kyle. It must be a real directory of
+  regular files: each is copied as Kyle, size-bounded to 64 MiB, checked for
+  the ELF magic, and installed into the snapshot. The staging directory is
+  never executed on the host.
 
 The binary, each unit and each drop-in are read with
 `setpriv --reuid=kyle --regid=kyle --init-groups -- head -c <cap+1>` into the
@@ -219,6 +255,14 @@ Also everything whose file name matches `*ollama*`, `*docker*`, `*sunshine*`,
 `*avahi*`, `*cloud-init*`, `*tailscale*` or `*forticlient*` in the snapshot's
 system unit directories.
 
+`greetd.service` is the one exception: it stays loadable (not masked) and gets
+`/etc/systemd/system/greetd.service.d/99-canary.conf` with
+`ConditionPathExists=/etc/gimbal-session/canary-never-start-greetd`, so it
+skips at start but `systemctl show greetd.service -p ExecStart` still answers.
+Contract test 10 needs that. If the unit is masked (as the S2 script did),
+test 10 falls back to reading the vendor unit file and drop-ins, so the test
+works with either script.
+
 The system and user (`gs`) running-unit lists inside the container are
 captured through `--pipe` so the review can see what actually started. The
 snapshot keeps the host's `/etc/systemd/user/*.wants`, so global user units
@@ -301,12 +345,61 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
     `/tmp`; verify with `machinectl list` and
     `find /var/lib/machines -name 'gimbal-canary-*'` + `btrfs subvolume show`.
 
+## S3 modes and the run record
+
+`run-apt` (all as root, no caller input):
+
+1. `apt-get -s -o Debug::NoLocking=1 --with-new-pkgs upgrade`, parsed exactly
+   as `gimbal-session` parses it. Kernel packages (`linux-image-*`,
+   `linux-headers-*`, `linux-modules-*`) are logged and then held inside the
+   snapshot only.
+2. `apt-get --download-only -o Debug::NoLocking=1 -o
+   Dir::Cache::archives=/var/tmp/gimbal-canary-debs-<stamp>
+   --with-new-pkgs upgrade`. No `apt-get update`, no host cache.
+3. The `.deb` files are copied into the snapshot's
+   `/var/cache/apt/archives/`; `systemd-nspawn -D <snap> --machine=<machine>
+   --private-users=pick --private-users-ownership=auto --private-network
+   --pipe` runs `apt-mark hold <kernels>` and then
+   `DEBIAN_FRONTEND=noninteractive apt-get --no-download --with-new-pkgs
+   upgrade -y` without booting the container.
+4. `dpkg-query --admindir=<snap>/var/lib/dpkg -W -f
+   '${Package}\t${Architecture}\t${Version}\n'` is captured before and after.
+
+`libscenefx-0.5.so` is hand-installed and owned by no package, so no apt
+entry can trigger a run. Every mode's snapshot carries the current copy, so
+`run`, `run-apt` and `run-mango` all exercise it when Mango starts; a hand
+replacement is covered only by running the canary or
+`check-update --mango`. Nothing watches the file itself.
+
+`run-mango` copies the staged `mango` (required), `mmsg` and `mangonag`
+(optional) into the snapshot's `/usr/bin` as root `0755`, after reading them
+as Kyle and checking size, `O_NOFOLLOW`-style regular-file status and ELF
+magic.
+
+Every run writes `/var/lib/gimbal-session/runs/<stamp>/` atomically: the
+files are built in a sibling `.tmp-*` directory, then renamed. It holds:
+
+- `result` — `passed` or `failed`;
+- `mode` — `run`, `run-apt` or `run-mango`;
+- `started`, `finished` — UTC `YYYY-MM-DDTHH:MM:SSZ`;
+- `packages.txt` — the snapshot's full `dpkg-query` list after the install;
+- `mango.sha256` — `run-mango` only;
+- `failed-tests.txt` — every `FAIL ...` line from both selftest captures.
+
+The directories are root:root `0755`, the files root:root `0644`. The newest
+20 records are kept. `gimbal-session check-update` trusts a record only when
+every directory and file on the path is root-owned and not group- or
+world-writable, so a record written by the user can never count.
+
 ## Known limits
 
-- S1's Part C has run (approved at `0e878f8`). S2's Part B is next: the new
-  6a–6e tests and the two-canary-run timing rules have not been exercised
-  yet. The result parent keeps its historical `/tmp/gimbal-s1-canary/` name;
-  S2's final captures are copied into `notes/S2-final/` after the run.
+- S1's Part C and S2's Part B have run. S3's `run-apt`, `run-mango`, the run
+  records and contract test 10 are Part A until the review and Kyle's install
+  of the batched script and sudoers rule. The result parent keeps its
+  historical `/tmp/gimbal-s1-canary/` name; final captures are copied into
+  `notes/S3-final/` after Part B.
+- The time limits for `run-apt` (1800 s) and `run-mango` (900 s) are
+  provisional; Part B measures them and notes/S3.md proposes the real ones.
 - The container has no network and no VT, so greetd and the live DRM/seat
   proof are out of scope here (S3/S5).
 - r1 deletes every host enablement symlink under

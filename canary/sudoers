@@ -1,5 +1,5 @@
-# sudoers rule for the gimbal-session canary.
+# # sudoers rule for the gimbal-session canary.
 # Install as /etc/sudoers.d/gimbal-session-canary (mode 0440, root:root).
-# sudo-rs 0.2.13 matches command arguments exactly; these three entries allow
-# only the three fixed arguments. The script checks its own arguments too.
-kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
+# sudo-rs 0.2.13 matches command arguments exactly; these five entries allow
+# only the five fixed arguments. The script checks its own arguments too.
+kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary run-apt, /usr/local/sbin/gimbal-session-canary run-mango, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
