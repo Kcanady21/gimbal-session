@@ -22,8 +22,10 @@ mod manifest;
 mod records;
 
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, ExitCode};
 
+const MAIN_BIN: &str = "/usr/bin/gimbal-session";
 const MANIFEST: &str = "/usr/share/gimbal-session/compat.toml";
 const LOG_TAG: &str = "gimbal-session-gate";
 const MAX_MANIFEST_SIZE: u64 = 1024 * 1024;
@@ -38,6 +40,9 @@ struct Change {
 }
 
 fn main() -> ExitCode {
+    if !main_binary_installed() {
+        return fail_open("gimbal-session is not installed");
+    }
     let input = match read_stdin() {
         Ok(input) => input,
         Err(err) => return fail_open(&err),
@@ -130,6 +135,12 @@ fn find_untested(
         }
     }
     untested
+}
+
+fn main_binary_installed() -> bool {
+    std::fs::metadata(MAIN_BIN)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 fn read_stdin() -> Result<String, String> {
