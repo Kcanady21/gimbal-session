@@ -1,0 +1,10 @@
+// gimbal-session apt backstop gate (S4).
+//
+// Every watched package must be canary-tested before plain apt installs a new
+// version of it. The hook reads apt's version-3 package list on stdin, compares
+// versions, and never downloads or runs the canary itself.
+//
+// `sudo GIMBAL_SESSION_GATE=off apt ...` bypasses it for one command; sudo
+// strips the environment, so the assignment must be after sudo.
+DPkg::Pre-Install-Pkgs { "/usr/libexec/gimbal-session/apt-gate"; };
+DPkg::Tools::Options::/usr/libexec/gimbal-session/apt-gate::Version "3";

@@ -272,7 +272,6 @@ impl Manifest {
     }
 
     /// The watched package names, in component then declaration order.
-    #[cfg(test)]
     pub fn watched_packages(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for packages in self.watch.values() {

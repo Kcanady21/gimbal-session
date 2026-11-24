@@ -1,0 +1,8 @@
+# Test manifest for the canary's run-gate mode.
+#
+# The watch list is one fake package, so the four scenarios can prove the apt
+# backstop with real apt inside a throwaway snapshot. This file is never
+# installed on the host.
+
+[watch]
+gate-test = ["gimbal-gate-test-watched"]

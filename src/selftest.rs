@@ -29,6 +29,8 @@ use crate::units::{
 use crate::{Origin, SELFTEST_ALLOWED, SELFTEST_ENV, config};
 
 const STUB_UNIT: &str = "gimbal-selftest-stub.service";
+const PORTAL_UNIT: &str = "xdg-desktop-portal.service";
+const PORTAL_STUB_MARKER: &str = "/etc/gimbal-session/portal-unit-stub";
 const FIXTURE_DIR: &str = "/usr/lib/gimbal-session/selftest";
 const NEVER_READY: &str = "/usr/lib/gimbal-session/selftest/never-ready";
 const EXIT_NOW: &str = "/usr/lib/gimbal-session/selftest/exit-now";
@@ -579,6 +581,43 @@ fn test_environment_restore() -> Result<(), String> {
 fn test_target_graph() -> Result<(), String> {
     cleanup();
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
+
+    // The shipped portal drop-in must be loaded. Start it before the session:
+    // Requisite=graphical-session.target makes that fail at once. The canary
+    // installs a stub unit with the same name when the real portal is absent,
+    // so the drop-in is always measured.
+    let portal_stub = Path::new(PORTAL_STUB_MARKER).is_file();
+    let started = Instant::now();
+    let portal_start = manager.start_unit(PORTAL_UNIT);
+    let portal_ms = started.elapsed().as_millis();
+    let requisite = manager.unit_requisite(PORTAL_UNIT)?;
+    if portal_start.is_ok() {
+        let _ = manager.stop_unit(PORTAL_UNIT);
+        return Err(format!(
+            "{PORTAL_UNIT} started before graphical-session.target"
+        ));
+    }
+    if portal_ms > 5_000 {
+        return Err(format!(
+            "{PORTAL_UNIT} took {portal_ms} ms to fail before the session"
+        ));
+    }
+    if !requisite
+        .iter()
+        .any(|dep| dep == "graphical-session.target")
+    {
+        return Err(format!(
+            "{PORTAL_UNIT} does not require graphical-session.target (Requisite={requisite:?})"
+        ));
+    }
+    let _ = manager.stop_unit(PORTAL_UNIT);
+    if portal_stub {
+        println!("  xdg-desktop-portal is not installed; checked the stub unit's drop-in");
+    } else {
+        println!("  {PORTAL_UNIT} Requisite includes graphical-session.target");
+    }
+    println!("  portal start before the session failed in {portal_ms} ms");
+
     manager.start_unit(SESSION_TARGET)?;
     if !manager.unit_is_active("graphical-session.target") {
         return Err("gimbal-session.target did not bring up graphical-session.target".into());

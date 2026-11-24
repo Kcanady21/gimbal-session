@@ -15,8 +15,10 @@ mod logging;
 mod logind;
 mod manifest;
 mod process;
+mod records;
 mod selftest;
 mod sha256;
+mod unattended;
 mod units;
 
 use std::io::{Read, Write};
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
         },
         Some("app") => app::run(&args[1..]),
         Some("check-update") => gate::run(&args[1..]),
+        Some("print-unattended-blacklist") => unattended::run(&args[1..]),
         Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
             print_usage();
             ExitCode::SUCCESS
@@ -77,6 +80,7 @@ fn print_usage() {
          app [--name <id>] [--background] -- <cmd> [args...]\n\
          check-update --apt [--force-canary] [--manifest <path>] [--porcelain]\n\
          check-update --mango <build-dir> [--manifest <path>] [--porcelain]\n\
+         print-unattended-blacklist [--manifest <path>]\n\
          internal: finalize | watch <pid>"
     );
 }

@@ -349,6 +349,15 @@ impl Manager {
         self.property(&unit, iface, property_name)
     }
 
+    /// The unit's `Requisite=` dependencies. Used by contract test 5 to prove
+    /// the shipped portal drop-in was loaded.
+    pub fn unit_requisite(&self, name: &str) -> Result<Vec<String>, String> {
+        let unit = self
+            .unit_object_opt(name)?
+            .ok_or_else(|| format!("{name} is not loaded"))?;
+        self.property_strings(&unit, UNIT_IFACE, "Requisite")
+    }
+
     /// The unit's queued or running job id, or `None` when it has no job.
     ///
     /// `Job` is `(uo)` on the generic Unit interface, and job id 0 means no
@@ -436,6 +445,23 @@ impl Manager {
             .deserialize()
             .map_err(|e| format!("Get {name} reply: {e}"))?;
         String::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
+    }
+
+    /// Like `property`, for a property typed `as` (e.g. `Requisite`).
+    fn property_strings(&self, path: &str, iface: &str, name: &str) -> Result<Vec<String>, String> {
+        let reply = block_on(self.connection.call_method(
+            Some(SYSTEMD),
+            path,
+            Some(PROPERTIES),
+            "Get",
+            &(iface, name),
+        ))
+        .map_err(|e| format!("Get {iface}.{name}: {e}"))?;
+        let value: OwnedVariant = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Get {name} reply: {e}"))?;
+        Vec::<String>::try_from(value).map_err(|e| format!("Get {name} type: {e}"))
     }
 
     /// Like `property`, for the properties typed `u` (e.g. `MainPID`).

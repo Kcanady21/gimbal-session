@@ -19,16 +19,17 @@ without touching Kyle's running desktop. It:
 8. deletes the container and the snapshot, and verifies nothing named
    `gimbal-canary-*` is left.
 
-The `run` and `run-mango` modes have a 15-minute (900 s) overall watchdog;
-`run-apt` has 30 minutes (1800 s). A run exits 0 only when both `selftest`
-runs pass contract tests 1–10 (including S2's 6a–6e and S3's 10). The watchdog
-is a real hang detector, not a budget: the per-step limits add up to less
-than it, so reaching it means something blocked.
+The `run`, `run-mango` and `run-gate` modes have a 15-minute (900 s) overall
+watchdog; `run-apt` has 30 minutes (1800 s). `run`, `run-apt` and `run-mango`
+exit 0 only when both `selftest` runs pass contract tests 1–10 (including S2's
+6a–6e and S3's 10). `run-gate` exits 0 only when all four hook scenarios behave
+as listed. The watchdog is a real hang detector, not a budget: the per-step
+limits add up to less than it, so reaching it means something blocked.
 
-Five fixed arguments are accepted: `run`, `run-apt`, `run-mango`, `cleanup`,
-`status`. Anything else (including an extra argument) exits 2. The script
-reads no `$HOME`, `$XDG_*` or `$GIMBAL_*` from the caller: it sets `PATH`,
-`LC_ALL`, `LANG`, `HOME=/root` and `umask 0077` itself.
+Six fixed arguments are accepted: `run`, `run-apt`, `run-mango`, `run-gate`,
+`cleanup`, `status`. Anything else (including an extra argument) exits 2. The
+script reads no `$HOME`, `$XDG_*` or `$GIMBAL_*` from the caller: it sets
+`PATH`, `LC_ALL`, `LANG`, `HOME=/root` and `umask 0077` itself.
 
 ## Install (Kyle)
 
@@ -43,14 +44,14 @@ sudo visudo -c
 `canary/sudoers` contains:
 
 ```
-kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary run-apt, /usr/local/sbin/gimbal-session-canary run-mango, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
+kyle ALL=(root) NOPASSWD: /usr/local/sbin/gimbal-session-canary run, /usr/local/sbin/gimbal-session-canary run-apt, /usr/local/sbin/gimbal-session-canary run-mango, /usr/local/sbin/gimbal-session-canary run-gate, /usr/local/sbin/gimbal-session-canary cleanup, /usr/local/sbin/gimbal-session-canary status
 ```
 
 sudo-rs 0.2.13 documents that command arguments in `sudoers` "have to match
-exactly" and that `"*"` can match trailing arguments. So the five fixed
+exactly" and that `"*"` can match trailing arguments. So the six fixed
 arguments are restricted here, and the script's own argument check is a
 second line of defence. `visudo -c` is the check; if sudo-rs rejects the
-multi-command line, split it into three lines, one per argument.
+multi-command line, split it into lines, one per argument.
 
 Remove everything with (**cleanup first**):
 
@@ -68,11 +69,13 @@ sudo -n /usr/local/sbin/gimbal-session-canary status
 sudo -n /usr/local/sbin/gimbal-session-canary run
 sudo -n /usr/local/sbin/gimbal-session-canary run-apt
 sudo -n /usr/local/sbin/gimbal-session-canary run-mango
+sudo -n /usr/local/sbin/gimbal-session-canary run-gate
 sudo -n /usr/local/sbin/gimbal-session-canary cleanup
 ```
 
-`run-apt` and `run-mango` are normally started by
-`gimbal-session check-update`, which takes no arguments from the caller:
+`run-apt`, `run-mango` and `run-gate` are normally started by
+`gimbal-session check-update` (or, for run-gate, by Part B's acceptance step),
+which takes no arguments from the caller:
 
 - `run-apt` computes the pending set itself with the same simulate `gimbal`
   uses, downloads the packages into a fresh random directory under
@@ -82,6 +85,17 @@ sudo -n /usr/local/sbin/gimbal-session-canary cleanup
   `~kyle/.local/state/gimbal-session/canary-input/mango/`, checks each file
   (`O_NOFOLLOW`-style regular-file test, 64 MiB bound, ELF magic), installs it
   into the snapshot's `/usr/bin`, then boots and runs the selftests.
+- `run-gate` does not boot. It installs the `apt-gate` binary and the hook
+  config into the snapshot, installs `data/test/gate-compat.toml` as the
+  manifest, removes the snapshot's run records, builds two tiny local packages
+  (`gimbal-gate-test-watched` 1–3 and `gimbal-gate-test-unwatched` 1–2), and
+  proves four apt scenarios: a watched upgrade is refused; the same upgrade
+  with `GIMBAL_SESSION_GATE=off` succeeds and logs the bypass; an unwatched
+  upgrade succeeds; and a `chmod 000` manifest makes a new watched version
+  succeed with the fail-open warning. It writes a normal run record with
+  `mode` `run-gate` and a `gate.txt` of each scenario's apt status and hook
+  line. `check-update` and `apt-gate` never treat a `run-gate` record as
+  evidence that a version was tested.
 
 `status` changes nothing. It requires root (otherwise it could not read the
 snapshot tree reliably) and prints the machines, real btrfs subvolumes, result
@@ -145,7 +159,8 @@ The script reads only, **as Kyle**:
 - `~/Documents/03.) Code-Projects/gimbal-session/units/*.target` and
   `*.slice`;
 - `~/Documents/03.) Code-Projects/gimbal-session/units/*.slice.d/*.conf`
-  (S2's `session.slice.d/50-gimbal-session.conf`);
+  (S2's `session.slice.d/50-gimbal-session.conf`) and
+  `units/*.service.d/*.conf` (S4's portal and ProtonPlus drop-ins);
 - `~/Documents/03.) Code-Projects/gimbal-session/data/compat.toml` (S3's
   tested-version manifest, installed at
   `/usr/share/gimbal-session/compat.toml`);
@@ -157,6 +172,10 @@ The script reads only, **as Kyle**:
   regular files: each is copied as Kyle, size-bounded to 64 MiB, checked for
   the ELF magic, and installed into the snapshot. The staging directory is
   never executed on the host.
+- for `run-gate` only, `target/release/apt-gate`, `data/test/gate-compat.toml`
+  and `data/apt/95gimbal-session-gate`, all read as Kyle with the same bounded,
+  symlink-refusing copy. The test manifest watches only
+  `gimbal-gate-test-watched`.
 
 The binary, each unit and each drop-in are read with
 `setpriv --reuid=kyle --regid=kyle --init-groups -- head -c <cap+1>` into the
@@ -353,6 +372,19 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
 
 ## S3 modes and the run record
 
+`run-gate` (all as root, no caller input, no boot):
+
+1. Install `apt-gate`, `95gimbal-session-gate` and the one-package test
+   manifest into the snapshot; remove the snapshot's
+   `/var/lib/gimbal-session/runs/`.
+2. Build `gimbal-gate-test-watched` versions 1, 2 and 3 and
+   `gimbal-gate-test-unwatched` versions 1 and 2 with `dpkg-deb --build
+   --root-owner-group`, install version 1 of each with the gate bypassed, then
+   run the four scenarios. Watched version 3 exists because a reinstall of the
+   same version is allowed by design and would not exercise fail-open.
+3. Write `gate.txt`, `packages.txt` and a `run-gate` record; result `passed`
+   only when every scenario matched.
+
 `run-apt` (all as root, no caller input):
 
 1. `apt-get -s -o Debug::NoLocking=1 --with-new-pkgs upgrade`, parsed exactly
@@ -396,11 +428,16 @@ Every run writes `/var/lib/gimbal-session/runs/<stamp>/` atomically: the
 files are built in a sibling `.tmp-*` directory, then renamed. It holds:
 
 - `result` — `passed` or `failed`;
-- `mode` — `run`, `run-apt` or `run-mango`;
+- `mode` — `run`, `run-apt`, `run-mango` or `run-gate`;
 - `started`, `finished` — UTC `YYYY-MM-DDTHH:MM:SSZ`;
 - `packages.txt` — the snapshot's full `dpkg-query` list after the install;
 - `mango.sha256` — `run-mango` only;
-- `failed-tests.txt` — every `FAIL ...` line from both selftest captures.
+- `gate.txt` — `run-gate` only: `scenario N apt=<status> hook=<lines>`;
+- `failed-tests.txt` — every `FAIL ...` line from both selftest captures, or
+  the failed run-gate scenarios.
+
+A `run-gate` record is never evidence that a package version passed the
+contract tests. Both `check-update` and the apt backstop ignore it.
 
 The directories are root:root `0755`, the files root:root `0644`. The newest
 20 records are kept. `gimbal-session check-update` trusts a record only when
@@ -409,13 +446,13 @@ world-writable, so a record written by the user can never count.
 
 ## Known limits
 
-- S1's Part C and S2's Part B have run. S3's `run-apt`, `run-mango`, the run
-  records and contract test 10 are Part A until the review and Kyle's install
-  of the batched script and sudoers rule. The result parent keeps its
-  historical `/tmp/gimbal-s1-canary/` name; final captures are copied into
-  `notes/S3-final/` after Part B.
-- The time limits for `run-apt` (1800 s) and `run-mango` (900 s) are
-  provisional; Part B measures them and notes/S3.md proposes the real ones.
+- S1's Part C, S2's Part B and S3's Part B have run. S4's `run-gate`, the new
+  service drop-ins and the contract-test-5 portal check are Part A until the
+  review and Kyle's install of the batched script and sudoers rule. The result
+  parent keeps its historical `/tmp/gimbal-s1-canary/` name; final captures are
+  copied into `notes/S4-final/` after Part B.
+- The time limits for `run-apt` (1800 s), `run-mango` (900 s) and `run-gate`
+  (900 s) are provisional; Part B measures them.
 - The container has no network and no VT, so greetd and the live DRM/seat
   proof are out of scope here (S3/S5).
 - r1 deletes every host enablement symlink under

@@ -22,13 +22,12 @@ use std::process::{Command, ExitCode};
 use rustix::fs::{Mode, OFlags};
 
 use crate::manifest::{self, MAX_MANIFEST_SIZE, Manifest};
+use crate::records::{self, RUNS_DIR, RecordInfo};
 use crate::sha256;
 
 pub const SUDO: &str = "/usr/bin/sudo";
 pub const CANARY: &str = "/usr/local/sbin/gimbal-session-canary";
-pub const RUNS_DIR: &str = "/var/lib/gimbal-session/runs";
 pub const MAX_INPUT_SIZE: u64 = 64 * 1024 * 1024;
-pub const MAX_RECORD_SIZE: u64 = 8 * 1024 * 1024;
 
 /// One pending apt upgrade, as `apt-get -s` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,23 +59,6 @@ impl Class {
 pub struct Classified {
     pub pending: Pending,
     pub class: Class,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordInfo {
-    pub id: String,
-    pub result: String,
-    pub failed: Vec<String>,
-    pub packages: Vec<(String, String, String)>,
-    pub mango: Option<String>,
-}
-
-impl RecordInfo {
-    fn covers(&self, pending: &Pending) -> bool {
-        self.packages.iter().any(|(name, arch, version)| {
-            name == &pending.name && arch == &pending.arch && version == &pending.new
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +252,7 @@ fn check_apt(options: &Options, canary: &dyn CanaryRunner) -> u8 {
             None
         }
     };
-    let records = load_records(&options.runs_dir, options.record_owner);
+    let records = records::load_records(&options.runs_dir, options.record_owner);
     let classified = classify(&pending, manifest.as_ref(), &records.passing);
 
     if !options.porcelain {
@@ -296,7 +278,13 @@ fn check_apt(options: &Options, canary: &dyn CanaryRunner) -> u8 {
         Verdict::Passed { record, .. } => {
             let missing: Vec<String> = untested
                 .iter()
-                .filter(|package| !record.covers(&package.pending))
+                .filter(|package| {
+                    !record.covers(
+                        &package.pending.name,
+                        &package.pending.arch,
+                        &package.pending.new,
+                    )
+                })
                 .map(|package| {
                     format!(
                         "{}:{} {}",
@@ -470,7 +458,10 @@ pub fn classify(
                     Class::Tested
                 }
                 Some(_) => {
-                    if passing.iter().any(|record| record.covers(package)) {
+                    if passing
+                        .iter()
+                        .any(|record| record.covers(&package.name, &package.arch, &package.new))
+                    {
                         Class::Tested
                     } else {
                         Class::Untested
@@ -504,218 +495,23 @@ fn load_manifest(options: &Options) -> Result<Manifest, String> {
         .map_err(|err| format!("the manifest {} is invalid: {err}", path.display()))
 }
 
-struct Records {
-    passing: Vec<RecordInfo>,
-}
-
-fn load_records(runs_dir: &Path, owner: u32) -> Records {
-    let mut passing = Vec::new();
-    let ids = match list_run_ids(runs_dir, owner) {
-        Ok(ids) => ids,
-        Err(err) => {
-            if runs_dir.exists() {
-                eprintln!("gimbal-session: check-update: warning: ignoring run records: {err}");
-            }
-            return Records { passing };
-        }
-    };
-    for id in ids {
-        match load_record(&runs_dir.join(&id), owner) {
-            Ok(record) if record.result == "passed" => passing.push(record),
-            Ok(_) => {}
-            Err(err) => {
-                eprintln!("gimbal-session: check-update: warning: ignoring run record {id}: {err}")
-            }
-        }
-    }
-    Records { passing }
-}
-
-/// Run ids, newest last. The directory and its parent must be root-owned and
-/// not group- or world-writable, or the whole set is refused.
-fn list_run_ids(runs_dir: &Path, owner: u32) -> Result<Vec<String>, String> {
-    if !runs_dir.exists() {
-        return Ok(Vec::new());
-    }
-    if let Some(parent) = runs_dir.parent()
-        && parent.exists()
-        && !trusted_path(parent, owner)
-    {
-        return Err(format!("{} is not trusted", parent.display()));
-    }
-    if !trusted_dir(runs_dir, owner) {
-        return Err(format!("{} is not a trusted directory", runs_dir.display()));
-    }
-    let entries = std::fs::read_dir(runs_dir)
-        .map_err(|err| format!("cannot list {}: {err}", runs_dir.display()))?;
-    let mut ids = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("cannot list {}: {err}", runs_dir.display()))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        if trusted_dir(&entry.path(), owner) {
-            ids.push(name.to_string());
-        } else {
-            eprintln!(
-                "gimbal-session: check-update: warning: ignoring untrusted run record {name}"
-            );
-        }
-    }
-    ids.sort();
-    Ok(ids)
-}
-
-fn load_record(dir: &Path, owner: u32) -> Result<RecordInfo, String> {
-    if !trusted_dir(dir, owner) {
-        return Err("the directory is not root-owned or is writable".into());
-    }
-    let id = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("?")
-        .to_string();
-    let result = read_record_text(&dir.join("result"), owner, 4096)?;
-    let result = result.trim().to_string();
-    if result != "passed" && result != "failed" {
-        return Err(format!("result is `{result}`, not passed or failed"));
-    }
-    let failed = match read_optional(&dir.join("failed-tests.txt"), owner)? {
-        Some(text) => {
-            let mut lines: Vec<String> = Vec::new();
-            for line in text.lines().filter(|line| line.starts_with("FAIL ")) {
-                if !lines.iter().any(|seen| seen == line) {
-                    lines.push(line.to_string());
-                }
-            }
-            lines
-        }
-        None => Vec::new(),
-    };
-    let packages = match read_optional(&dir.join("packages.txt"), owner)? {
-        Some(text) => parse_packages(&text)?,
-        None => Vec::new(),
-    };
-    let mango = match read_optional(&dir.join("mango.sha256"), owner)? {
-        Some(text) => {
-            let value = text.trim().to_string();
-            if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("mango.sha256 is not 64 hex digits".into());
-            }
-            Some(value)
-        }
-        None => None,
-    };
-    Ok(RecordInfo {
-        id,
-        result,
-        failed,
-        packages,
-        mango,
-    })
-}
-
-fn parse_packages(text: &str) -> Result<Vec<(String, String, String)>, String> {
-    let mut out = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 3 || fields.iter().any(|field| field.is_empty()) {
-            return Err(format!(
-                "packages.txt line {} is not `name<TAB>arch<TAB>version`",
-                index + 1
-            ));
-        }
-        out.push((
-            fields[0].to_string(),
-            fields[1].to_string(),
-            fields[2].to_string(),
-        ));
-    }
-    Ok(out)
-}
-
-fn read_optional(path: &Path, owner: u32) -> Result<Option<String>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    read_record_text(path, owner, MAX_RECORD_SIZE).map(Some)
-}
-
-fn read_record_text(path: &Path, owner: u32, limit: u64) -> Result<String, String> {
-    String::from_utf8(read_trusted(path, owner, limit)?)
-        .map_err(|_| format!("{} is not UTF-8", path.display()))
-}
-
-fn read_trusted(path: &Path, owner: u32, limit: u64) -> Result<Vec<u8>, String> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    let file = File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("cannot stat {}: {err}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.uid() != owner {
-        return Err(format!("{} is not owned by uid {owner}", path.display()));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is group- or world-writable", path.display()));
-    }
-    if meta.len() > limit {
-        return Err(format!("{} is larger than {limit} bytes", path.display()));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} grew past {limit} bytes", path.display()));
-    }
-    Ok(bytes)
-}
-
-fn trusted_path(path: &Path, owner: u32) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.uid() == owner && meta.mode() & 0o022 == 0,
-        Err(_) => false,
-    }
-}
-
-fn trusted_dir(path: &Path, owner: u32) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0,
-        Err(_) => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // running the canary
 
 fn run_and_read(mode: &str, options: &Options, canary: &dyn CanaryRunner) -> Verdict {
-    let before: BTreeSet<String> = match list_run_ids(&options.runs_dir, options.record_owner) {
-        Ok(ids) => ids.into_iter().collect(),
-        Err(err) => {
-            eprintln!("gimbal-session: check-update: warning: {err}");
-            BTreeSet::new()
-        }
-    };
+    let before: BTreeSet<String> =
+        match records::list_run_ids(&options.runs_dir, options.record_owner) {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                eprintln!("gimbal-session: check-update: warning: {err}");
+                BTreeSet::new()
+            }
+        };
     let run = match canary.run(mode) {
         Ok(run) => run,
         Err(err) => return Verdict::Error(err),
     };
-    let after = match list_run_ids(&options.runs_dir, options.record_owner) {
+    let after = match records::list_run_ids(&options.runs_dir, options.record_owner) {
         Ok(ids) => ids,
         Err(err) => return Verdict::Error(format!("cannot read the run records: {err}")),
     };
@@ -734,7 +530,7 @@ fn run_and_read(mode: &str, options: &Options, canary: &dyn CanaryRunner) -> Ver
         ));
     }
     let id = new[0].clone();
-    let record = match load_record(&options.runs_dir.join(&id), options.record_owner) {
+    let record = match records::load_record(&options.runs_dir.join(&id), options.record_owner) {
         Ok(record) => record,
         Err(err) => {
             return Verdict::Error(format!("run record {id} is missing or malformed: {err}"));
@@ -1154,9 +950,14 @@ date = "2026-11-24"
         .unwrap();
         let records = vec![RecordInfo {
             id: "r".into(),
+            mode: "run-apt".into(),
             result: "passed".into(),
             failed: vec![],
-            packages: vec![("libfoo".into(), "i386".into(), "1.1-1".into())],
+            packages: vec![crate::records::PackageVersion {
+                name: "libfoo".into(),
+                arch: "i386".into(),
+                version: "1.1-1".into(),
+            }],
             mango: None,
         }];
         let pending = vec![
@@ -1196,7 +997,24 @@ date = "2026-11-24"
         // World-writable: the whole record set is refused.
         std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o777)).unwrap();
         let uid = rustix::process::geteuid().as_raw();
-        assert!(list_run_ids(&runs, uid).is_err());
+        assert!(records::list_run_ids(&runs, uid).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_gate_records_are_never_evidence_of_a_tested_version() {
+        let dir = temporary("run-gate");
+        let runs = dir.join("runs");
+        let record = runs.join("20261124T000000Z");
+        std::fs::create_dir_all(&record).unwrap();
+        write(&record.join("result"), "passed\n");
+        write(&record.join("mode"), "run-gate\n");
+        write(&record.join("packages.txt"), "systemd\tamd64\t260\n");
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let records = records::load_records(&runs, uid);
+        assert!(records.passing.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1207,12 +1025,13 @@ date = "2026-11-24"
         let record = runs.join("20261124T000000Z");
         std::fs::create_dir_all(&record).unwrap();
         write(&record.join("result"), "passed\n");
+        write(&record.join("mode"), "run-apt\n");
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
         let uid = rustix::process::geteuid().as_raw();
-        let loaded = load_record(&record, uid).unwrap();
+        let loaded = records::load_record(&record, uid).unwrap();
         assert!(loaded.packages.is_empty());
         write(&record.join("packages.txt"), "broken line\n");
-        assert!(load_record(&record, uid).is_err());
+        assert!(records::load_record(&record, uid).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1222,6 +1041,7 @@ date = "2026-11-24"
             id: "r".into(),
             record: RecordInfo {
                 id: "r".into(),
+                mode: "run-apt".into(),
                 result: "passed".into(),
                 failed: vec![],
                 packages: vec![],
@@ -1256,6 +1076,7 @@ date = "2026-11-24"
                 let dir = self.runs.join("20261124T010203Z");
                 std::fs::create_dir_all(&dir).unwrap();
                 write(&dir.join("result"), &format!("{result}\n"));
+                write(&dir.join("mode"), "run-apt\n");
                 write(&dir.join("failed-tests.txt"), &failed);
                 write(&dir.join("packages.txt"), "systemd\tamd64\t260\n");
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1293,7 +1114,7 @@ date = "2026-11-24"
         match verdict {
             Verdict::Passed { id, record } => {
                 assert_eq!(id, "20261124T010203Z");
-                assert!(record.covers(&pending("systemd", "amd64", None, "260")));
+                assert!(record.covers("systemd", "amd64", "260"));
             }
             other => panic!("{other:?}"),
         }
