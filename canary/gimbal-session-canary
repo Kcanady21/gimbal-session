@@ -1802,7 +1802,7 @@ case "$ACTION" in
     cleanup)
         cleanup_command
         ;;
-    run | run-apt | run-mango)
+    run | run-apt | run-mango | run-gate)
         run_command
         ;;
 esac
