@@ -235,7 +235,14 @@ fn parse_args(args: &[String]) -> Result<(Subject, Options), String> {
 // apt
 
 fn check_apt(options: &Options, canary: &dyn CanaryRunner) -> u8 {
-    let pending = match apt_pending() {
+    let native = match native_arch() {
+        Ok(native) => native,
+        Err(err) => {
+            eprintln!("gimbal-session: check-update: {err}");
+            return 3;
+        }
+    };
+    let pending = match apt_pending(&native) {
         Ok(pending) => pending,
         Err(err) => {
             eprintln!("gimbal-session: check-update: {err}");
@@ -253,7 +260,7 @@ fn check_apt(options: &Options, canary: &dyn CanaryRunner) -> u8 {
         }
     };
     let records = records::load_records(&options.runs_dir, options.record_owner);
-    let classified = classify(&pending, manifest.as_ref(), &records.passing);
+    let classified = classify(&pending, manifest.as_ref(), &records.passing, &native);
 
     if !options.porcelain {
         for package in &classified {
@@ -335,7 +342,7 @@ fn human_package(package: &Classified) -> String {
     )
 }
 
-fn apt_pending() -> Result<Vec<Pending>, String> {
+fn apt_pending(native: &str) -> Result<Vec<Pending>, String> {
     let output = Command::new("/usr/bin/apt-get")
         .args([
             "-s",
@@ -352,7 +359,7 @@ fn apt_pending() -> Result<Vec<Pending>, String> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|_| "apt-get simulate output is not UTF-8".to_string())?;
-    parse_apt(&text, &native_arch()?)
+    parse_apt(&text, native)
 }
 
 fn native_arch() -> Result<String, String> {
@@ -443,28 +450,40 @@ fn parse_inst(line: &str, native: &str) -> Result<Pending, String> {
 // classification
 
 /// `true` when a watched version is already known to pass.
+///
+/// A watched package is gated only on the native architecture or on `all`.
+/// A foreign-architecture copy (say `libdrm2:i386`) never touches the login
+/// path and is reported as `unwatched`, so it does not look like something the
+/// canary should test.
 pub fn classify(
     pending: &[Pending],
     manifest: Option<&Manifest>,
     passing: &[RecordInfo],
+    native: &str,
 ) -> Vec<Classified> {
     pending
         .iter()
         .map(|package| {
-            let class = match manifest {
-                None => Class::Untested,
-                Some(manifest) if !manifest.is_watched(&package.name) => Class::Unwatched,
-                Some(manifest) if manifest.tested_version(&package.name, &package.new) => {
-                    Class::Tested
-                }
-                Some(_) => {
-                    if passing
-                        .iter()
-                        .any(|record| record.covers(&package.name, &package.arch, &package.new))
-                    {
+            let class = if !is_gated_arch(&package.arch, native) {
+                // A foreign-architecture copy is never watched, even when the
+                // manifest is missing and every other package is fail-closed.
+                Class::Unwatched
+            } else {
+                match manifest {
+                    None => Class::Untested,
+                    Some(manifest) if !manifest.is_watched(&package.name) => Class::Unwatched,
+                    Some(manifest) if manifest.tested_version(&package.name, &package.new) => {
                         Class::Tested
-                    } else {
-                        Class::Untested
+                    }
+                    Some(_) => {
+                        if passing
+                            .iter()
+                            .any(|record| record.covers(&package.name, &package.arch, &package.new))
+                        {
+                            Class::Tested
+                        } else {
+                            Class::Untested
+                        }
                     }
                 }
             };
@@ -474,6 +493,11 @@ pub fn classify(
             }
         })
         .collect()
+}
+
+/// A watched package counts only on the native architecture or on `all`.
+fn is_gated_arch(arch: &str, native: &str) -> bool {
+    arch == native || arch == "all"
 }
 
 fn load_manifest(options: &Options) -> Result<Manifest, String> {
@@ -966,13 +990,14 @@ date = "2026-11-24"
             pending("libfoo", "amd64", Some("1"), "1.1-1"),
             pending("chatgpt", "amd64", Some("1"), "2"),
         ];
-        let classified = classify(&pending, Some(&manifest), &records);
+        let classified = classify(&pending, Some(&manifest), &records, "amd64");
         let classes: Vec<Class> = classified.iter().map(|item| item.class).collect();
         assert_eq!(
             classes,
             vec![
                 Class::Tested,
-                Class::Tested,
+                // A foreign-architecture copy never touches the login path.
+                Class::Unwatched,
                 Class::Untested,
                 Class::Unwatched
             ]
@@ -980,10 +1005,41 @@ date = "2026-11-24"
     }
 
     #[test]
-    fn a_missing_manifest_makes_everything_untested() {
+    fn watched_packages_are_gated_only_on_the_native_arch_or_all() {
+        let manifest = manifest::parse_manifest("[watch]\ncore = [\"systemd\"]\n").unwrap();
+        let pending = vec![
+            pending("systemd", "i386", Some("1"), "2"),
+            pending("systemd", "amd64", Some("1"), "2"),
+            pending("systemd", "all", Some("1"), "2"),
+        ];
+        let classified = classify(&pending, Some(&manifest), &[], "amd64");
+        let classes: Vec<Class> = classified.iter().map(|item| item.class).collect();
+        assert_eq!(
+            classes,
+            vec![Class::Unwatched, Class::Untested, Class::Untested]
+        );
+    }
+
+    #[test]
+    fn a_missing_manifest_makes_every_native_package_untested() {
         let pending = vec![pending("chatgpt", "amd64", Some("1"), "2")];
-        let classified = classify(&pending, None, &[]);
+        let classified = classify(&pending, None, &[], "amd64");
         assert_eq!(classified[0].class, Class::Untested);
+    }
+
+    #[test]
+    fn a_missing_manifest_still_leaves_foreign_arch_unwatched() {
+        let pending = vec![
+            pending("chatgpt", "amd64", Some("1"), "2"),
+            pending("chatgpt", "i386", Some("1"), "2"),
+            pending("chatgpt", "all", Some("1"), "2"),
+        ];
+        let classified = classify(&pending, None, &[], "amd64");
+        let classes: Vec<Class> = classified.iter().map(|item| item.class).collect();
+        assert_eq!(
+            classes,
+            vec![Class::Untested, Class::Unwatched, Class::Untested]
+        );
     }
 
     #[test]

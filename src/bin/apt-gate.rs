@@ -27,6 +27,7 @@ use std::process::{Command, ExitCode};
 
 const MAIN_BIN: &str = "/usr/bin/gimbal-session";
 const MANIFEST: &str = "/usr/share/gimbal-session/compat.toml";
+const DPKG: &str = "/usr/bin/dpkg";
 const LOG_TAG: &str = "gimbal-session-gate";
 const MAX_MANIFEST_SIZE: u64 = 1024 * 1024;
 const MAX_STDIN_SIZE: u64 = 8 * 1024 * 1024;
@@ -64,6 +65,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let native = match native_arch() {
+        Ok(native) => native,
+        Err(err) => return fail_open(&err),
+    };
     let manifest = match load_manifest() {
         Ok(manifest) => manifest,
         Err(err) => return fail_open(&err),
@@ -73,7 +78,7 @@ fn main() -> ExitCode {
         Err(err) => return fail_open(&format!("cannot read the run records: {err}")),
     };
 
-    let untested = find_untested(&manifest, &records, &changes);
+    let untested = find_untested(&manifest, &records, &changes, &native);
     if untested.is_empty() {
         return ExitCode::SUCCESS;
     }
@@ -91,11 +96,13 @@ fn main() -> ExitCode {
 }
 
 /// Return one human line per watched package moving to an untested version.
-/// Reinstalls, removals and non-watched packages never appear.
+/// Reinstalls, removals, non-watched packages and foreign-architecture copies
+/// never appear.
 fn find_untested(
     manifest: &manifest::Manifest,
     records: &records::Records,
     changes: &[Change],
+    native: &str,
 ) -> Vec<String> {
     let mut untested: Vec<String> = Vec::new();
     for change in changes {
@@ -106,6 +113,9 @@ fn find_untested(
             continue;
         };
         if new == "-" || change.old.as_deref() == Some(new) {
+            continue;
+        }
+        if !is_gated_arch(change.arch.as_deref(), native) {
             continue;
         }
         if !manifest.is_watched(&change.name) || manifest.tested_version(&change.name, new) {
@@ -135,6 +145,34 @@ fn find_untested(
         }
     }
     untested
+}
+
+/// A watched package is gated only on the native architecture or on `all`.
+/// A foreign-architecture copy never touches the login path, so it is not
+/// something the canary should test. Version-2 hook input has no architecture
+/// field; treat it as the native one.
+fn is_gated_arch(arch: Option<&str>, native: &str) -> bool {
+    match arch {
+        Some(arch) => arch == native || arch == "all",
+        None => true,
+    }
+}
+
+fn native_arch() -> Result<String, String> {
+    let output = Command::new(DPKG)
+        .arg("--print-architecture")
+        .output()
+        .map_err(|err| format!("cannot run {DPKG} --print-architecture: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("{DPKG} --print-architecture failed"));
+    }
+    let arch = String::from_utf8(output.stdout)
+        .map_err(|_| format!("{DPKG} --print-architecture output is not UTF-8"))?;
+    let arch = arch.trim();
+    if arch.is_empty() {
+        return Err(format!("{DPKG} --print-architecture printed nothing"));
+    }
+    Ok(arch.to_string())
 }
 
 fn main_binary_installed() -> bool {
@@ -369,6 +407,7 @@ date = "2026-11-24"
             &test_manifest(),
             &records::Records::default(),
             &[change("systemd", "259", "261", "amd64")],
+            "amd64",
         );
         assert_eq!(found, vec!["systemd 259 -> 261"]);
     }
@@ -384,6 +423,7 @@ date = "2026-11-24"
                 change("systemd", "259", "260.1-1ubuntu1", "amd64"),
                 change("libfoo", "1", "2", "amd64"),
             ],
+            "amd64",
         );
         assert!(found.is_empty(), "{found:?}");
     }
@@ -400,6 +440,7 @@ date = "2026-11-24"
                 change("systemd", "259", "259", "amd64"),
                 removal,
             ],
+            "amd64",
         );
         assert!(found.is_empty(), "{found:?}");
     }
@@ -410,7 +451,46 @@ date = "2026-11-24"
             &test_manifest(),
             &passing(&[("libfoo", "i386", "2")]),
             &[change("libfoo", "1", "2", "amd64")],
+            "amd64",
         );
         assert_eq!(found, vec!["libfoo 1 -> 2"]);
+    }
+
+    #[test]
+    fn a_foreign_arch_watched_version_is_not_gated() {
+        let found = find_untested(
+            &test_manifest(),
+            &records::Records::default(),
+            &[change("libfoo", "1", "2", "i386")],
+            "amd64",
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn version_two_input_without_an_arch_is_treated_as_native() {
+        let mut version_two = change("systemd", "259", "261", "amd64");
+        version_two.arch = None;
+        let found = find_untested(
+            &test_manifest(),
+            &records::Records::default(),
+            &[version_two],
+            "amd64",
+        );
+        assert_eq!(found, vec!["systemd 259 -> 261"]);
+    }
+
+    #[test]
+    fn native_and_all_first_installs_are_still_refused() {
+        let found = find_untested(
+            &test_manifest(),
+            &records::Records::default(),
+            &[
+                change("libfoo", "-", "2", "amd64"),
+                change("systemd", "-", "3", "all"),
+            ],
+            "amd64",
+        );
+        assert_eq!(found, vec!["libfoo - -> 2", "systemd - -> 3"]);
     }
 }
