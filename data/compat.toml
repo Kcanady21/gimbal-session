@@ -1,0 +1,33 @@
+# gimbal-session tested-version manifest.
+#
+# The watch list lives here, not in code, so adding a package needs no rebuild.
+# This file is installed read-only at /usr/share/gimbal-session/compat.toml;
+# `gimbal-session check-update --manifest data/compat.toml` reads the repo copy
+# before it is installed.
+#
+# The tested list starts empty. The first passing canary run (S3 Part B) is
+# what makes today's versions tested; nothing here was copied from a brief.
+#
+# Components follow design section 6.1 and the S3 brief's fact 2. `login` owns
+# /etc/pam.d/login, which /etc/pam.d/greetd includes. `libpam-runtime` ships
+# pam-auth-update, which generates /etc/pam.d/common-session, the file that
+# carries pam_systemd. `dbus-broker` is listed although it is not installed
+# today, so its arrival is watched too.
+#
+# Mango itself is not an apt package: its source build is tested with
+# `check-update --mango <build-dir>`, and a hash is never a tested version.
+
+[watch]
+systemd = ["systemd", "libsystemd0", "systemd-oomd"]
+logind = ["libpam-systemd"]
+dbus = ["dbus", "dbus-user-session", "dbus-broker"]
+greetd = ["greetd", "noctalia-greeter"]
+pam = ["libpam-modules", "login", "libpam-runtime"]
+mango-libraries = ["libwlroots-0.20", "libwayland-server0", "libwayland-client0", "libinput10", "libxkbcommon0", "libdrm2", "libpixman-1-0"]
+
+# Example of a tested entry, written only after a passing run:
+#
+# [tested.systemd]
+# versions = ["259.9-0ubuntu0.1"]
+# run = "20261124T120000Z"
+# date = "2026-11-24"

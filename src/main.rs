@@ -1,17 +1,22 @@
 //! gimbal-session: the session manager for Mango.
 //!
 //! S1 implements start, stop, status, the internal finalize/watch helpers,
-//! and selftest. S2 adds `app`; `check-update` is S3.
+//! and selftest. S2 adds `app`. S3 adds `check-update`, the tested-version
+//! manifest and contract test 10.
 
 mod app;
 mod compositor;
 mod config;
 mod env;
 mod fallback;
+mod gate;
+mod greetd;
 mod logging;
 mod logind;
+mod manifest;
 mod process;
 mod selftest;
+mod sha256;
 mod units;
 
 use std::io::{Read, Write};
@@ -56,7 +61,7 @@ fn main() -> ExitCode {
             _ => usage("watch needs a positive PID"),
         },
         Some("app") => app::run(&args[1..]),
-        Some("check-update") => not_implemented("check-update", "S3"),
+        Some("check-update") => gate::run(&args[1..]),
         Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
             print_usage();
             ExitCode::SUCCESS
@@ -70,6 +75,8 @@ fn print_usage() {
     eprintln!(
         "usage: gimbal-session start | stop | status | selftest\n\
          app [--name <id>] [--background] -- <cmd> [args...]\n\
+         check-update --apt [--force-canary] [--manifest <path>] [--porcelain]\n\
+         check-update --mango <build-dir> [--manifest <path>] [--porcelain]\n\
          internal: finalize | watch <pid>"
     );
 }
@@ -77,11 +84,6 @@ fn print_usage() {
 fn usage(message: &str) -> ExitCode {
     eprintln!("gimbal-session: error: {message}");
     print_usage();
-    ExitCode::from(2)
-}
-
-fn not_implemented(name: &str, phase: &str) -> ExitCode {
-    eprintln!("gimbal-session: {name} is not implemented until {phase}");
     ExitCode::from(2)
 }
 

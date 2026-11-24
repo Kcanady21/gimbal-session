@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Gimbal
+Comment=Gimbal session manager for Mango
+Exec=/usr/bin/gimbal-session start
+DesktopNames=mango;wlroots
+Icon=mango

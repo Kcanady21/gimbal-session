@@ -1,5 +1,6 @@
-//! Contract tests 1–5 and 7–9 from design section 6.3, run against the live
-//! user manager.
+//! Contract tests 1–5 and 7–10 from design section 6.3, run against the live
+//! user manager. Test 10 is the static greetd, session-entry and PAM check;
+//! it reads files and starts nothing.
 //!
 //! This is destructive by nature, so it refuses to run unless
 //! `/etc/gimbal-session/selftest-allowed` exists. Only the canary's throwaway
@@ -66,7 +67,7 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("gimbal-session selftest: contract tests 1-9");
+    println!("gimbal-session selftest: contract tests 1-10");
     let headless = match ensure_headless() {
         Ok(previous) => previous,
         Err(err) => {
@@ -82,7 +83,7 @@ pub fn run() -> ExitCode {
     }
 
     type TestFn = fn() -> Result<(), String>;
-    let tests: [(&str, TestFn); 13] = [
+    let tests: [(&str, TestFn); 14] = [
         ("1 logind sessions", test_logind),
         ("2 readiness and finalize", test_readiness),
         ("3 Mango leaves session alone", test_mango_isolated),
@@ -96,6 +97,7 @@ pub fn run() -> ExitCode {
         ("7 SIGKILL start", test_kill_start),
         ("8 SIGKILL Mango", test_kill_mango),
         ("9 fallback", test_fallback),
+        ("10 greetd", test_greetd),
     ];
 
     let mut failed = 0;
@@ -706,6 +708,24 @@ fn test_fallback() -> Result<(), String> {
     let _ = std::fs::remove_file(&recorder_log);
     let _ = std::fs::remove_file(&marker);
     result
+}
+
+// ---------------------------------------------------------------------------
+// 10: greetd config, session entries and PAM
+
+fn test_greetd() -> Result<(), String> {
+    let report = crate::greetd::check()?;
+    println!(
+        "  greetd config: {} ({})",
+        report.config_path.display(),
+        report.config_source
+    );
+    for entry in &report.session_entries {
+        println!("  {entry}");
+    }
+    println!("  PAM chain: {}", report.pam_chain.join(" -> "));
+    println!("  pam_systemd.so: {}", report.pam_module.display());
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
