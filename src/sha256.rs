@@ -132,6 +132,30 @@ mod tests {
     }
 
     #[test]
+    fn padding_boundary_vectors() {
+        assert_eq!(
+            sum(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sum(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sum(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    #[test]
+    fn million_a_vector() {
+        assert_eq!(
+            sum(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
     fn every_length_up_to_a_few_blocks_is_stable() {
         // Exercise each padding length without a reference vector.
         for len in 0..200 {

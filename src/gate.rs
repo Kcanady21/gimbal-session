@@ -1325,6 +1325,28 @@ date = "2026-11-24"
     }
 
     #[test]
+    fn a_failed_snapshot_upgrade_maps_to_exit_one_and_names_the_failed_test() {
+        let dir = temporary("failed-apt-install");
+        let runs = dir.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = "FAIL apt upgrade in the snapshot: \
+                    E: Sub-process /usr/bin/dpkg returned an error code (1)";
+        let canary = FakeCanary {
+            code: 1,
+            record: Mutex::new(Some(("failed".into(), format!("{line}\n")))),
+            runs: runs.clone(),
+        };
+        let verdict = run_and_read("run-apt", &options_with(&runs), &canary);
+        assert_eq!(verdict.failed(), vec![line]);
+        assert_eq!(code_for(&verdict, Ok(())), 1);
+        let mut expected = vec!["canary\tfailed\t20261124T010203Z"];
+        expected.push("failed-test\tapt upgrade in the snapshot");
+        assert_eq!(porcelain_lines(&[], &verdict, None), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_zero_exit_without_a_record_is_an_error() {
         let dir = temporary("no-record");
         let runs = dir.join("runs");

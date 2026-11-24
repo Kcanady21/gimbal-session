@@ -18,8 +18,9 @@
 #     selftest captures, and the copies of the inputs read as kyle)
 #   - /tmp/gimbal-s1-canary/<stamp>/ (results; the directory is chowned to
 #     kyle and every file in it is written as kyle, never by root)
-#   - /var/tmp/gimbal-canary-debs-<stamp>/ (run-apt's downloaded packages,
-#     root-private, deleted on every exit path)
+#   - /var/cache/gimbal-session/debs-<random>/ (run-apt's downloaded packages;
+#     the parent is root:root 0755 and created by root, the run directory is
+#     random and removed on every exit path)
 #   - /var/lib/gimbal-session/runs/<stamp>/ (the run record; root-owned, the
 #     only persistent host write, newest 20 kept)
 #   - the systemd-nspawn machine registration for gimbal-canary-*
@@ -44,7 +45,8 @@ readonly INPUT_MANIFEST="$STATE_DIR/compat.toml"
 readonly INPUT_DESKTOP="$STATE_DIR/gimbal.desktop"
 readonly RUNS_ROOT="/var/lib/gimbal-session"
 readonly RUNS_DIR="$RUNS_ROOT/runs"
-readonly DOWNLOAD_PREFIX="/var/tmp/gimbal-canary-debs-"
+readonly CACHE_ROOT="/var/cache/gimbal-session"
+readonly DOWNLOAD_PREFIX="$CACHE_ROOT/debs-"
 readonly MAX_RUNS=20
 readonly LOG_FILE="$STATE_DIR/canary.log"
 readonly ACL_FILE="$STATE_DIR/acl-uid"
@@ -74,6 +76,7 @@ DOWNLOAD_DIR=""
 MANGO_INPUT=""
 MANGO_SHA=""
 STARTED_AT=""
+APT_INSTALL_FAILED=0
 
 # --- logging ---------------------------------------------------------------
 
@@ -235,6 +238,11 @@ show_status() {
         found=1
         printf 'download: %s\n' "$path"
     done < <(download_dirs)
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        found=1
+        printf 'legacy download (not removed): %s\n' "$path"
+    done < <(legacy_download_dirs)
     if [ -d "$RUNS_DIR" ]; then
         while IFS= read -r path; do
             [ -n "$path" ] || continue
@@ -248,8 +256,24 @@ show_status() {
 # The results store is the only place a run leaves something behind. It is
 # root-owned and root-written; check-update trusts only those.
 download_dirs() {
+    [ -d "$CACHE_ROOT" ] || return 0
+    find "$CACHE_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'debs-*' 2>/dev/null
+}
+
+# The old script downloaded into /var/tmp. Directories from that build are
+# reported but never removed by this one: root must not rm -rf in a
+# world-writable directory. A run refuses to start while one exists.
+legacy_download_dirs() {
     [ -d /var/tmp ] || return 0
     find /var/tmp -mindepth 1 -maxdepth 1 -type d -name 'gimbal-canary-debs-*' 2>/dev/null
+}
+
+refuse_legacy_download_dirs() {
+    local dir
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        die "an older canary download directory is present: $dir; remove it by hand and retry"
+    done < <(legacy_download_dirs)
 }
 
 remove_download_dir() {
@@ -1095,6 +1119,10 @@ write_run_record() {
         [ -f "$file" ] || continue
         grep '^FAIL ' "$file" >> "$tmp/failed-tests.txt" 2>/dev/null || true
     done
+    if [ -f "$STATE_DIR/apt-failed-test.txt" ]; then
+        cat -- "$STATE_DIR/apt-failed-test.txt" >> "$tmp/failed-tests.txt" ||
+            die "cannot add the apt failure to the run record"
+    fi
     find "$tmp" -mindepth 1 -maxdepth 1 -type f -exec chmod 0644 {} +
     mv -- "$tmp" "$dir" || die "cannot publish run record $dir"
     log "run record $dir: $result"
@@ -1171,13 +1199,22 @@ nspawn_run() {
 }
 
 install_pending_apt() {
-    local count name
-    DOWNLOAD_DIR="${DOWNLOAD_PREFIX}${STAMP}"
-    install -d -m 0700 -o root -g root "$DOWNLOAD_DIR" ||
-        die "cannot create $DOWNLOAD_DIR"
+    local count line apt_log
+    ensure_root_dir "$CACHE_ROOT"
+    [ "$(stat -c %u:%g:%a "$CACHE_ROOT")" = "0:0:755" ] ||
+        die "$CACHE_ROOT must be root:root mode 0755"
+    DOWNLOAD_DIR="$(mktemp -d "${DOWNLOAD_PREFIX}XXXXXXXX")" ||
+        die "cannot create a download directory under $CACHE_ROOT"
+    chmod 0755 "$DOWNLOAD_DIR" || die "cannot set the mode of $DOWNLOAD_DIR"
+    getent passwd _apt > /dev/null 2>&1 ||
+        die "the apt sandbox user _apt does not exist"
+    install -d -m 0700 -o _apt -g root "$DOWNLOAD_DIR/partial" ||
+        die "cannot create $DOWNLOAD_DIR/partial for _apt"
     log "downloading the pending set into $DOWNLOAD_DIR"
-    # Debug::NoLocking=1 keeps apt away from the host's dpkg lock; the private
+    # Debug::NoLocking=1 keeps apt away from the host's dpkg lock; the random
     # archive directory keeps the host's cache untouched. No apt-get update.
+    # The run directory is root:root 0755 and partial/ is _apt:root 0700, so
+    # apt keeps its own unprivileged download sandbox.
     if ! timeout --kill-after=10 900 apt-get --download-only \
         -o Debug::NoLocking=1 \
         -o "Dir::Cache::archives=$DOWNLOAD_DIR" \
@@ -1185,7 +1222,6 @@ install_pending_apt() {
         -o Dir::Cache::srcpkgcache= \
         -o Dir::State::extended_states="$DOWNLOAD_DIR/extended_states" \
         -o Dir::Log="$DOWNLOAD_DIR" \
-        -o APT::Sandbox::User=root \
         -y --with-new-pkgs upgrade >> "$LOG_FILE" 2>&1; then
         die "apt-get --download-only failed"
     fi
@@ -1207,9 +1243,27 @@ install_pending_apt() {
     fi
 
     log "installing the pending set offline inside the snapshot"
-    nspawn_run 900 --setenv=DEBIAN_FRONTEND=noninteractive \
+    apt_log="$STATE_DIR/apt-install.log"
+    if ! nspawn_run 900 --setenv=DEBIAN_FRONTEND=noninteractive \
         /usr/bin/apt-get --no-download --with-new-pkgs upgrade -y \
-        >> "$LOG_FILE" 2>&1 || die "apt-get upgrade failed in the snapshot"
+        > "$apt_log" 2>&1; then
+        cat -- "$apt_log" >> "$LOG_FILE" 2>/dev/null || true
+        line="$(grep '^E: ' "$apt_log" | tail -n 1 || true)"
+        if [ -z "$line" ]; then
+            line="$(grep -v '^[[:space:]]*$' "$apt_log" | tail -n 1 || true)"
+        fi
+        [ -n "$line" ] || line="apt-get upgrade exited non-zero"
+        line="${line%$'\r'}"
+        printf 'FAIL apt upgrade in the snapshot: %s\n' "$line" \
+            > "$STATE_DIR/apt-failed-test.txt" ||
+            die "cannot record the failed apt install"
+        chmod 0600 "$STATE_DIR/apt-failed-test.txt" ||
+            die "cannot set the mode of apt-failed-test.txt"
+        log "offline apt install failed: $line"
+        return 1
+    fi
+    cat -- "$apt_log" >> "$LOG_FILE" 2>/dev/null || true
+    return 0
 }
 
 # --- run-mango --------------------------------------------------------------
@@ -1414,9 +1468,12 @@ run_command() {
     require_root
     take_lock
     init_state
+    refuse_legacy_download_dirs
+    APT_INSTALL_FAILED=0
     # Drop captures left by a crashed run so we never copy stale results.
     rm -f -- "$STATE_DIR"/*.out "$STATE_DIR"/*.exit "$STATE_DIR"/*.txt \
-        "$STATE_DIR"/*.sha256 "$STATE_DIR"/private-keys.list
+        "$STATE_DIR"/*.sha256 "$STATE_DIR"/private-keys.list \
+        "$STATE_DIR"/apt-install.log
     start_watchdog
     trap cleanup_all EXIT
     trap on_signal INT TERM HUP
@@ -1441,7 +1498,9 @@ run_command() {
     case "$ACTION" in
         run-apt)
             compute_pending_apt
-            install_pending_apt
+            if ! install_pending_apt; then
+                APT_INSTALL_FAILED=1
+            fi
             ;;
         run-mango)
             install_staged_mango
@@ -1450,11 +1509,18 @@ run_command() {
     esac
     capture_packages "$STATE_DIR/packages.txt"
 
-    boot_container
-    setup_render_acl
-
     local result=0 record
-    run_selftests || result=1
+    if [ "$APT_INSTALL_FAILED" -eq 1 ]; then
+        # A package that fails to install is the gate's most likely real
+        # catch. It counts as a failed test, not as a canary error: skip the
+        # boot, write the failed record and exit 1.
+        result=1
+        log "skipping the boot: the offline apt install failed in the snapshot"
+    else
+        boot_container
+        setup_render_acl
+        run_selftests || result=1
+    fi
     copy_results || result=1
     if [ "$result" -eq 0 ]; then
         record="passed"

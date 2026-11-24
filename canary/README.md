@@ -75,9 +75,9 @@ sudo -n /usr/local/sbin/gimbal-session-canary cleanup
 `gimbal-session check-update`, which takes no arguments from the caller:
 
 - `run-apt` computes the pending set itself with the same simulate `gimbal`
-  uses, downloads the packages into `/var/tmp/gimbal-canary-debs-<stamp>/`
-  (root-private, never the host cache), installs them offline inside the
-  snapshot, then boots and runs the selftests.
+  uses, downloads the packages into a fresh random directory under
+  `/var/cache/gimbal-session/` (root-owned, never the host cache), installs
+  them offline inside the snapshot, then boots and runs the selftests.
 - `run-mango` reads the staged build from the fixed path
   `~kyle/.local/state/gimbal-session/canary-input/mango/`, checks each file
   (`O_NOFOLLOW`-style regular-file test, 64 MiB bound, ELF magic), installs it
@@ -89,10 +89,12 @@ directories, download directories and run records whose names start with the
 fixed prefixes.
 
 `cleanup` terminates leftover canary machines, deletes leftover snapshots
-recursively, removes every `/var/tmp/gimbal-canary-debs-*` directory, and
+recursively, removes every `/var/cache/gimbal-session/debs-*` directory, and
 removes a leftover staging directory from the old script. Result directories
 under `/tmp/gimbal-s1-canary/` are kept, and so are the run records (the newest
-20 are kept automatically).
+20 are kept automatically). Old `/var/tmp/gimbal-canary-debs-*` directories are
+reported but never removed by the script; a run refuses to start while one
+exists, so Kyle can check and remove it by hand.
 
 `run` starts by cleaning up old canary leftovers, so a crashed run does not
 block the next one. A `flock` on the `/var/lib/machines` directory itself
@@ -113,9 +115,13 @@ file outside the allowed paths.
   is created fresh by root, then chowned to Kyle; every file inside it is
   written by `setpriv --reuid=kyle … tee`, never by root. Root writes no file
   directly under `/tmp/gimbal-s1-canary/`;
-- `/var/tmp/gimbal-canary-debs-<timestamp>/` — root:root mode 0700, used by
-  `run-apt` for the downloaded `.deb` files. It is removed on every exit path
-  and by `cleanup`;
+- `/var/cache/gimbal-session/` — root:root mode 0755, created by root. If
+  anything else exists at that path the run stops. Each `run-apt` creates a
+  random `debs-XXXXXXXX/` directory there, root:root mode 0755, with
+  `partial/` as `_apt:root` mode 0700 so apt keeps its sandbox. It is removed
+  on every exit path and by `cleanup`. Older
+  `/var/tmp/gimbal-canary-debs-*` directories are never removed by this
+  script;
 - `/var/lib/gimbal-session/runs/<timestamp>/` — root:root mode 0755 with
   root-owned 0644 files. This is the only persistent host write. Each run
   (pass or fail, every mode) writes one; the newest 20 are kept;
@@ -354,20 +360,24 @@ This is the walkthrough of section 3.2 of the S1 brief with the r1 changes.
    `linux-headers-*`, `linux-modules-*`) are logged and then held inside the
    snapshot only.
 2. `apt-get --download-only -o Debug::NoLocking=1 -o
-   Dir::Cache::archives=/var/tmp/gimbal-canary-debs-<stamp>
+   Dir::Cache::archives=/var/cache/gimbal-session/debs-<random>
    -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
    -o Dir::State::extended_states=<dir>/extended_states -o Dir::Log=<dir>
-   -o APT::Sandbox::User=root --with-new-pkgs upgrade`. No `apt-get update`,
-   no host cache, and apt's history/term logs and extended_states also go to
-   the private directory, so the host's `/var/log/apt` and
-   `/var/lib/apt/extended_states` are untouched. The sandbox user is root because the download directory is
-   root-private 0700; apt's default `_apt` user could not write to it.
+   --with-new-pkgs upgrade`. No `apt-get update`, no host cache, and apt's
+   history/term logs and extended_states also go to the private directory, so
+   the host's `/var/log/apt` and `/var/lib/apt/extended_states` are untouched.
+   The run directory is root:root `0755` and `partial/` is `_apt:root` `0700`,
+   so apt keeps its unprivileged download sandbox; there is no
+   `APT::Sandbox::User=root` override.
 3. The `.deb` files are copied into the snapshot's
    `/var/cache/apt/archives/`; `systemd-nspawn -D <snap> --machine=<machine>
    --private-users=pick --private-users-ownership=auto --private-network
    --pipe` runs `apt-mark hold <kernels>` and then
    `DEBIAN_FRONTEND=noninteractive apt-get --no-download --with-new-pkgs
-   upgrade -y` without booting the container.
+   upgrade -y` without booting the container. If that upgrade fails, the run
+   writes a `failed` record whose `failed-tests.txt` starts with
+   `FAIL apt upgrade in the snapshot: <apt's last error line>`, captures the
+   snapshot's package state, skips the boot, cleans up and exits 1.
 4. `dpkg-query --admindir=<snap>/var/lib/dpkg -W -f
    '${Package}\t${Architecture}\t${Version}\n'` is captured before and after.
 

@@ -499,7 +499,10 @@ fn pam_walk(
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.first() == Some(&"@include") {
+        let Some(first) = fields.first() else {
+            continue;
+        };
+        if *first == "@include" {
             let target = fields.get(1).ok_or_else(|| {
                 format!("/etc/pam.d/{name}:{}: @include without a file", index + 1)
             })?;
@@ -514,7 +517,25 @@ fn pam_walk(
             }
             continue;
         }
-        if fields.first() != Some(&"session") {
+        // A leading `-` on the type means "skip if the module is missing".
+        let kind = first.strip_prefix('-').unwrap_or(first);
+        if kind == "session" && matches!(fields.get(1), Some(&"include") | Some(&"substack")) {
+            let keyword = fields[1];
+            let target = fields.get(2).ok_or_else(|| {
+                format!("/etc/pam.d/{name}:{}: {keyword} without a file", index + 1)
+            })?;
+            if fields.len() != 3 {
+                return Err(format!(
+                    "/etc/pam.d/{name}:{}: {keyword} takes one name",
+                    index + 1
+                ));
+            }
+            if let Some(found) = pam_walk(root, target, stack)? {
+                return Ok(Some(found));
+            }
+            continue;
+        }
+        if kind != "session" {
             continue;
         }
         if let Some(module) = fields
@@ -711,6 +732,50 @@ mod tests {
         let root = pam_root("pam-ok");
         let (chain, module) = check_pam(&root).unwrap();
         assert_eq!(chain, vec!["greetd", "login", "common-session"]);
+        assert!(module.ends_with("pam_systemd.so"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_pam_include_and_substack_are_followed() {
+        let root = temporary("pam-linux-include");
+        write(&root, "/etc/pam.d/greetd", "session include login\n");
+        write(
+            &root,
+            "/etc/pam.d/login",
+            "session substack common-session\n",
+        );
+        write(
+            &root,
+            "/etc/pam.d/common-session",
+            "session optional pam_systemd.so\n",
+        );
+        write(
+            &root,
+            "/usr/lib/x86_64-linux-gnu/security/pam_systemd.so",
+            "",
+        );
+        let (chain, module) = check_pam(&root).unwrap();
+        assert_eq!(chain, vec!["greetd", "login", "common-session"]);
+        assert!(module.ends_with("pam_systemd.so"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_leading_dash_on_the_session_type_is_accepted() {
+        let root = temporary("pam-dash");
+        write(
+            &root,
+            "/etc/pam.d/greetd",
+            "-session optional pam_systemd.so\n",
+        );
+        write(
+            &root,
+            "/usr/lib/x86_64-linux-gnu/security/pam_systemd.so",
+            "",
+        );
+        let (chain, module) = check_pam(&root).unwrap();
+        assert_eq!(chain, vec!["greetd"]);
         assert!(module.ends_with("pam_systemd.so"));
         let _ = std::fs::remove_dir_all(&root);
     }
