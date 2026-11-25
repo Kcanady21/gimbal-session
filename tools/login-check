@@ -55,7 +55,7 @@ classify_entry() {
         '' | *[!0-9]*) fallback=0 ;;
     esac
     case "$cgroup" in
-        */user@*.service/session-graphical.slice*)
+        */user@*.service/session.slice/session-graphical.slice/*)
             printf 'gimbal'
             ;;
         */session-*.scope)
@@ -69,6 +69,45 @@ classify_entry() {
             printf 'unknown'
             ;;
     esac
+}
+
+# Pure session-id chooser, so tests can call it without any host state.
+# $1 the environment's XDG_SESSION_ID, $2 the value from Mango's
+# /proc/<pid>/environ, $3 newline-separated "id seat class active" candidates
+# from loginctl. Prints "<id>\t<source>"; the id is empty when all three fail.
+# A Ghostty shell is a D-Bus-activated service, so its environment has no
+# XDG_SESSION_ID even though Mango itself does.
+select_session_id() {
+    local env_id="$1" mango_id="$2" candidates="$3"
+    local id seat class active
+    if [ -n "$env_id" ]; then
+        printf '%s\tenvironment\n' "$env_id"
+        return 0
+    fi
+    if [ -n "$mango_id" ]; then
+        printf '%s\tMango environ\n' "$mango_id"
+        return 0
+    fi
+    while read -r id seat class active; do
+        [ -n "$id" ] || continue
+        if [ "$seat" = seat0 ] && [ "$class" = user ] && [ "$active" = yes ]; then
+            printf '%s\tloginctl seat0 session\n' "$id"
+            return 0
+        fi
+    done <<<"$candidates"
+    printf '\tnone\n'
+}
+
+# loginctl list-sessions columns: SESSION UID USER SEAT LEADER CLASS TTY IDLE
+# SINCE. Active is a property, so it is read per session.
+loginctl_candidates() {
+    local id _uid _user seat _leader class _rest active
+    loginctl list-sessions --no-legend 2>/dev/null |
+        while read -r id _uid _user seat _leader class _rest; do
+            [ -n "$id" ] || continue
+            active="$(loginctl show-session "$id" -p Active --value 2>/dev/null || true)"
+            printf '%s %s %s %s\n' "$id" "${seat:--}" "${class:--}" "${active:-unknown}"
+        done
 }
 
 status_field() {
@@ -284,23 +323,40 @@ main() {
 
     # --- logind -----------------------------------------------------------
 
-    local session_id logind_out logind_rc
+    local session_id session_source logind_out logind_rc
+    local mango_env_session candidates picked
     session_id="${XDG_SESSION_ID:-}"
+    session_source="environment"
+    if [ -z "$session_id" ]; then
+        mango_env_session=""
+        if [ -n "$mango_pid" ]; then
+            mango_env_session="$(tr '\0' '\n' <"/proc/$mango_pid/environ" 2>/dev/null |
+                sed -n 's/^XDG_SESSION_ID=//p' | head -n1 || true)"
+        fi
+        candidates="$(loginctl_candidates)"
+        picked="$(select_session_id "" "$mango_env_session" "$candidates")"
+        IFS=$'\t' read -r session_id session_source <<<"$picked"
+    fi
     logind_rc=0
     report ""
     report "== logind"
+    report "    session id: ${session_id:-none} (from $session_source)"
     if [ -n "$session_id" ]; then
         logind_out="$(loginctl show-session "$session_id" \
             -p Id -p Type -p Class -p State -p Active -p Seat -p VTNr 2>&1)" || logind_rc=$?
         printf '%s\n' "$logind_out" | sed 's/^/    /' >>"$OUT_FILE"
     else
         logind_rc=1
-        logind_out="XDG_SESSION_ID is unset"
+        logind_out="no session id (environment, Mango's environ and loginctl all empty)"
         report "    $logind_out"
     fi
 
     if [ "$logind_rc" -ne 0 ]; then
-        warn "logind: XDG_SESSION_ID is unset or the session is not readable"
+        if [ -n "$session_id" ]; then
+            warn "logind: session $session_id (from $session_source) is not readable"
+        else
+            warn "logind: no session id (environment, Mango's environ and loginctl)"
+        fi
     else
         local l_type l_class l_state l_active l_seat l_vt
         l_type="$(prop_value Type "$logind_out")"
@@ -313,7 +369,7 @@ main() {
             [ "$l_state" != active ] || [ "$l_active" != yes ]; then
             warn "logind: session $session_id is type=$l_type class=$l_class state=$l_state active=$l_active"
         else
-            ok "logind: session $session_id type=$l_type class=$l_class state=$l_state active=$l_active seat=${l_seat:-none} vt=${l_vt:-none}"
+            ok "logind: session $session_id type=$l_type class=$l_class state=$l_state active=$l_active seat=${l_seat:-none} vt=${l_vt:-none} (from $session_source)"
         fi
     fi
 
@@ -364,7 +420,7 @@ main() {
         fi
 
         proof_cgroup="$(sed -n 's/^0:://p' "/proc/$proof_pid/cgroup" 2>/dev/null || true)"
-        expected_cgroup="user@$(id -u).service/session-graphical.slice"
+        expected_cgroup="user@$(id -u).service/session.slice/session-graphical.slice"
         report "    cgroup: ${proof_cgroup:-unreadable}"
         case "$proof_cgroup" in
             *"/$expected_cgroup"*)
