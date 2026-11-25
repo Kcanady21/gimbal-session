@@ -1417,6 +1417,10 @@ prepare_gate_packages() {
     # ownership mapping. Everything dpkg-deb inspects is explicitly 0755:
     # the canary's umask is 0077, and dpkg-deb refuses a 0700 control dir.
     mkdir -p "$basedir/debs"
+    # apt copies a local .deb into its cache before handing it to dpkg. The
+    # default cache path is relative, which made apt pass dpkg the bare
+    # basename and fail. Give run-gate an absolute, container-writable cache.
+    install -d -m 0777 -o root -g root "$SNAP/tmp/gimbal-gate-cache"
     for name in "$GATE_WATCHED" "$GATE_UNWATCHED"; do
         local versions=(1 2)
         [ "$name" = "$GATE_WATCHED" ] && versions=(1 2 3)
@@ -1473,7 +1477,9 @@ gate_record() {
 
 gate_install_version() {
     local name=$1 ver=$2; shift 2
-    nspawn_run 180 "$@" /usr/bin/apt-get install -y --no-download \
+    nspawn_run 180 "$@" /usr/bin/apt-get \
+        -o Dir::Cache::archives=/tmp/gimbal-gate-cache \
+        install -y --no-download \
         "/root/gimbal-gate/debs/${name}_${ver}_all.deb"
 }
 
