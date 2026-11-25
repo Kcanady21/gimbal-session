@@ -12,6 +12,7 @@
 # s4-uninstall.sh owns that. It never touches mango.desktop, /usr/bin/mango,
 # /etc/greetd, /etc/pam.d or ~/.config.
 set -euo pipefail
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SESSION_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"

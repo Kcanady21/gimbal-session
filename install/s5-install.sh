@@ -13,6 +13,7 @@
 # It never runs systemctl, daemon-reload or loginctl, and never touches
 # /etc/greetd, /etc/pam.d, ~/.config, /usr/bin/mango or mango.desktop.
 set -euo pipefail
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SESSION_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
