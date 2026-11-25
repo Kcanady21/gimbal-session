@@ -11,21 +11,39 @@
 //! `start` opens it. If it cannot be opened, logging stays on stderr and the
 //! start never fails because of it.
 //!
+//! When the file does open and stderr is a tty, stderr is silenced: greetd
+//! gives the session the VT, so otherwise teardown lines are painted on the
+//! text console before the greeter returns.
+//!
 //! Callers must never pass environment values here, only names.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{Mode, OFlags, open};
 
 static START_LOG: Mutex<Option<File>> = Mutex::new(None);
+static STDERR_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Whether a line should still go to stderr. Once `start.log` is open, a tty
+/// stderr is the VT: writing there paints the teardown over the console.
+fn keep_stderr(log_opened: bool, stderr_is_tty: bool) -> bool {
+    !(log_opened && stderr_is_tty)
+}
+
+fn stderr_is_tty() -> bool {
+    std::io::stderr().is_terminal()
+}
 
 fn emit(prefix: &str, message: &str) {
     let line = format!("gimbal-session: {prefix}{message}");
-    eprintln!("{line}");
+    if STDERR_ENABLED.load(Ordering::Relaxed) {
+        eprintln!("{line}");
+    }
     if let Ok(mut sink) = START_LOG.lock()
         && let Some(file) = sink.as_mut()
     {
@@ -47,8 +65,9 @@ pub fn error(message: &str) {
 }
 
 /// Start mirroring log lines to `start.log` beside the fallback marker.
-/// Failure is deliberately silent beyond stderr: a login must not depend on
-/// a log file. The previous `start.log` becomes `start.log.1`.
+/// Failure is deliberately silent: a login must not depend on a log file.
+/// The previous `start.log` becomes `start.log.1`. If the file opens and
+/// stderr is a tty, stderr is silenced from here on.
 pub fn start_log(marker: &Path) {
     let Some(dir) = marker.parent() else {
         return;
@@ -61,6 +80,7 @@ pub fn start_log(marker: &Path) {
         && let Ok(mut sink) = START_LOG.lock()
     {
         *sink = Some(file);
+        STDERR_ENABLED.store(keep_stderr(true, stderr_is_tty()), Ordering::Relaxed);
     }
 }
 
@@ -120,6 +140,14 @@ mod tests {
         ));
         std::fs::create_dir(&path).expect("create temp dir");
         path
+    }
+
+    #[test]
+    fn stderr_is_dropped_only_when_the_log_is_open_and_stderr_is_a_tty() {
+        assert!(!keep_stderr(true, true));
+        assert!(keep_stderr(true, false));
+        assert!(keep_stderr(false, true));
+        assert!(keep_stderr(false, false));
     }
 
     #[test]
