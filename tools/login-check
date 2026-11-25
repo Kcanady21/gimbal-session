@@ -1,0 +1,463 @@
+#!/bin/bash
+# tools/login-check: record the facts of this login and print a short summary.
+#
+# Run it once after logging in, as kyle:
+#
+#   tools/login-check
+#
+# The full report goes to
+#   ~/.local/state/gimbal-session/login-checks/<UTC timestamp>.txt
+# and only the OK/WARN/FAIL summary is printed.
+#
+# Everything it does is read-only toward systemd: loginctl, systemctl show and
+# journalctl. It never starts, stops or reloads a unit.
+#
+# GIMBAL_LOGIN_CHECK_DIR overrides the output directory; it exists only so the
+# script can be tested without writing to the real state directory.
+
+set -uo pipefail
+
+readonly USER_NAME="${USER:-$(id -un)}"
+readonly STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}"
+readonly OUT_DIR="${GIMBAL_LOGIN_CHECK_DIR:-$STATE_ROOT/gimbal-session/login-checks}"
+
+OUT_FILE=""
+FAILURES=0
+WARNINGS=0
+
+report() { printf '%s\n' "$*" >>"$OUT_FILE"; }
+
+declare -a SUMMARY=()
+ok() { SUMMARY+=("OK   $*"); }
+warn() {
+    SUMMARY+=("WARN $*")
+    WARNINGS=$((WARNINGS + 1))
+}
+fail() {
+    SUMMARY+=("FAIL $*")
+    FAILURES=$((FAILURES + 1))
+}
+
+# Pure classifier, so tests can call it without any host state.
+# $1 cgroup, $2 fallback count, $3 Mango pid.
+classify_entry() {
+    local cgroup="$1" fallback="$2" pid="$3"
+    if [ -z "$pid" ]; then
+        printf 'none'
+        return 0
+    fi
+    case "$fallback" in
+        '' | *[!0-9]*) fallback=0 ;;
+    esac
+    case "$cgroup" in
+        */user@*.service/session-graphical.slice*)
+            printf 'gimbal'
+            ;;
+        */session-*.scope)
+            if [ "$fallback" -gt 0 ]; then
+                printf 'fallback'
+            else
+                printf 'plain'
+            fi
+            ;;
+        *)
+            printf 'unknown'
+            ;;
+    esac
+}
+
+status_field() {
+    sed -n "s/^$1: //p" <<<"$2"
+}
+
+prop_value() {
+    sed -n "s/^$1=//p" <<<"$2"
+}
+
+first_pid() {
+    local pids
+    mapfile -t pids < <("$@" 2>/dev/null || true)
+    printf '%s' "${pids[0]:-}"
+}
+
+placement() {
+    local label="$1"
+    shift
+    local pid cgroup
+    pid="$(first_pid "$@")"
+    if [ -z "$pid" ]; then
+        report "    $label: not running"
+        return 1
+    fi
+    cgroup="$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null || true)"
+    report "    $label: pid $pid cgroup ${cgroup:-unreadable}"
+    return 0
+}
+
+main() {
+    umask 077
+    if ! mkdir -p -- "$OUT_DIR"; then
+        printf 'ERROR: cannot create %s\n' "$OUT_DIR" >&2
+        return 1
+    fi
+    chmod 700 -- "$OUT_DIR" 2>/dev/null || true
+
+    local stamp n
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    OUT_FILE="$OUT_DIR/$stamp.txt"
+    n=1
+    while [ -e "$OUT_FILE" ]; do
+        OUT_FILE="$OUT_DIR/$stamp-$n.txt"
+        n=$((n + 1))
+    done
+    : >"$OUT_FILE"
+
+    report "login-check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    report "host: $(uname -n)"
+    report "user: $USER_NAME (uid $(id -u))"
+    report "desktop: XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset} XDG_SESSION_DESKTOP=${XDG_SESSION_DESKTOP:-unset}"
+    report ""
+
+    # --- which entry this login used -------------------------------------
+
+    local status_out status_rc running fallback_count next_login
+    local session_state mango_state last_reason
+    status_rc=0
+    status_out="$(gimbal-session status 2>&1)" || status_rc=$?
+
+    running="$(status_field running "$status_out")"
+    fallback_count="$(status_field 'fallback count' "$status_out")"
+    next_login="$(status_field 'next login' "$status_out")"
+    session_state="$(status_field 'session target' "$status_out")"
+    mango_state="$(status_field 'mango state' "$status_out")"
+    last_reason="$(status_field 'last fallback reason' "$status_out")"
+    case "$fallback_count" in
+        '' | *[!0-9]*) fallback_count=0 ;;
+    esac
+
+    report "== gimbal-session status"
+    if [ "$status_rc" -eq 0 ]; then
+        printf '%s\n' "$status_out" | sed 's/^/    /' >>"$OUT_FILE"
+    else
+        report "    (exit $status_rc)"
+        printf '%s\n' "$status_out" | sed 's/^/    /' >>"$OUT_FILE"
+    fi
+
+    local mango_pid mango_cgroup entry
+    mango_pid="$(first_pid pgrep -u "$USER_NAME" -x mango)"
+    mango_cgroup=""
+    if [ -n "$mango_pid" ]; then
+        mango_cgroup="$(sed -n 's/^0:://p' "/proc/$mango_pid/cgroup" 2>/dev/null || true)"
+    fi
+    entry="$(classify_entry "$mango_cgroup" "$fallback_count" "$mango_pid")"
+
+    report ""
+    report "== session"
+    report "    entry: $entry"
+    report "    mango pid: ${mango_pid:-none}"
+    report "    mango cgroup: ${mango_cgroup:-none}"
+    report "    status running: ${running:-unknown}"
+    report "    mango state: ${mango_state:-unknown}"
+    report "    session target: ${session_state:-unknown}"
+    report "    fallback count: $fallback_count"
+    if [ -n "$next_login" ]; then
+        report "    next login: $next_login"
+    fi
+    if [ -n "$last_reason" ]; then
+        report "    last fallback reason: $last_reason"
+    fi
+
+    case "$entry" in
+        gimbal)
+            ok "entry: Gimbal managed session"
+            if [ "$running" != yes ]; then
+                warn "gimbal-session status is running=${running:-unknown} in a Gimbal session"
+            fi
+            if [ "$session_state" != active ]; then
+                warn "gimbal-session.target is ${session_state:-unknown}"
+            fi
+            ;;
+        plain)
+            ok "entry: plain Mango session"
+            ;;
+        fallback)
+            if [ -n "$last_reason" ]; then
+                fail "entry: fallback after a failed managed start ($last_reason)"
+            else
+                fail "entry: fallback after a failed managed start"
+            fi
+            ;;
+        none)
+            fail "entry: no Mango process; there is no desktop"
+            ;;
+        *)
+            warn "entry: Mango is in an unrecognised cgroup (${mango_cgroup:-unreadable})"
+            ;;
+    esac
+    if [ "$entry" != fallback ] && [ "$fallback_count" -gt 0 ]; then
+        if [ -n "$last_reason" ]; then
+            fail "fallback marker set: count $fallback_count ($last_reason)"
+        else
+            fail "fallback marker set: count $fallback_count"
+        fi
+    fi
+    if [ "$running" = yes ] && [ "$entry" != gimbal ]; then
+        warn "gimbal-session status says running=yes but Mango is not in its slice"
+    fi
+    if [ "$status_rc" -ne 0 ]; then
+        warn "gimbal-session status failed (exit $status_rc)"
+    fi
+
+    # --- logind -----------------------------------------------------------
+
+    local session_id logind_out logind_rc
+    session_id="${XDG_SESSION_ID:-}"
+    logind_rc=0
+    report ""
+    report "== logind"
+    if [ -n "$session_id" ]; then
+        logind_out="$(loginctl show-session "$session_id" \
+            -p Id -p Type -p Class -p State -p Active -p Seat -p VTNr 2>&1)" || logind_rc=$?
+        printf '%s\n' "$logind_out" | sed 's/^/    /' >>"$OUT_FILE"
+    else
+        logind_rc=1
+        logind_out="XDG_SESSION_ID is unset"
+        report "    $logind_out"
+    fi
+
+    if [ "$logind_rc" -ne 0 ]; then
+        warn "logind: XDG_SESSION_ID is unset or the session is not readable"
+    else
+        local l_type l_class l_state l_active l_seat l_vt
+        l_type="$(prop_value Type "$logind_out")"
+        l_class="$(prop_value Class "$logind_out")"
+        l_state="$(prop_value State "$logind_out")"
+        l_active="$(prop_value Active "$logind_out")"
+        l_seat="$(prop_value Seat "$logind_out")"
+        l_vt="$(prop_value VTNr "$logind_out")"
+        if [ "$l_type" != wayland ] || [ "$l_class" != user ] ||
+            [ "$l_state" != active ] || [ "$l_active" != yes ]; then
+            warn "logind: session $session_id is type=$l_type class=$l_class state=$l_state active=$l_active"
+        else
+            ok "logind: session $session_id type=$l_type class=$l_class state=$l_state active=$l_active seat=${l_seat:-none} vt=${l_vt:-none}"
+        fi
+    fi
+
+    # --- seat proof (Gimbal only) ----------------------------------------
+
+    if [ "$entry" = gimbal ]; then
+        report ""
+        report "== seat proof (Gimbal)"
+        local main_pid proof_pid env_out p_session p_seat
+        local proof_cgroup expected_cgroup
+        main_pid="$(systemctl --user show gimbal-mango.service -p MainPID --value 2>/dev/null || true)"
+        report "    gimbal-mango.service MainPID: ${main_pid:-unknown}"
+        case "$main_pid" in
+            '' | 0 | *[!0-9]*) proof_pid="$mango_pid" ;;
+            *) proof_pid="$main_pid" ;;
+        esac
+        if [ -n "$main_pid" ] && [ "$main_pid" != 0 ] && [ "$main_pid" != "$mango_pid" ]; then
+            warn "seat proof: gimbal-mango MainPID $main_pid is not the Mango process $mango_pid"
+        fi
+
+        if [ -n "$proof_pid" ]; then
+            env_out="$(tr '\0' '\n' <"/proc/$proof_pid/environ" 2>/dev/null |
+                grep -E '^(XDG_SESSION_ID|XDG_SEAT)=' || true)"
+            report "    pid $proof_pid environ (names and these two values only):"
+            printf '%s\n' "$env_out" | sed 's/^/      /' >>"$OUT_FILE"
+            p_session="$(prop_value XDG_SESSION_ID "$env_out")"
+            p_seat="$(prop_value XDG_SEAT "$env_out")"
+            if [ -n "$p_session" ] && [ -n "$p_seat" ]; then
+                ok "seat proof: Mango holds XDG_SESSION_ID=$p_session XDG_SEAT=$p_seat"
+            else
+                warn "seat proof: Mango has no XDG_SESSION_ID/XDG_SEAT in its environment"
+            fi
+        else
+            warn "seat proof: no Mango process to read"
+        fi
+
+        proof_cgroup="$(sed -n 's/^0:://p' "/proc/$proof_pid/cgroup" 2>/dev/null || true)"
+        expected_cgroup="user@$(id -u).service/session-graphical.slice"
+        report "    cgroup: ${proof_cgroup:-unreadable}"
+        case "$proof_cgroup" in
+            *"/$expected_cgroup"*)
+                ok "seat proof: Mango is in session-graphical.slice under user@$(id -u).service"
+                ;;
+            *)
+                fail "seat proof: Mango is outside session-graphical.slice (${proof_cgroup:-unreadable})"
+                ;;
+        esac
+
+        local seat_journal seat_rc seat_line
+        seat_rc=0
+        seat_journal="$(journalctl --user -b -u gimbal-mango.service --no-pager 2>&1)" || seat_rc=$?
+        seat_line="$(printf '%s\n' "$seat_journal" | grep -F "Seat opened with backend" | tail -n1 || true)"
+        report "    libseat line: ${seat_line:-not found}"
+        if [ -n "$seat_line" ]; then
+            ok "seat proof: libseat opened the seat ($seat_line)"
+        else
+            warn "seat proof: libseat 'Seat opened with backend' line not found"
+        fi
+        if [ "$seat_rc" -ne 0 ]; then
+            warn "seat proof: journalctl for gimbal-mango.service failed (exit $seat_rc)"
+        fi
+    fi
+
+    # --- placement --------------------------------------------------------
+
+    report ""
+    report "== placement"
+    if ! placement noctalia pgrep -u "$USER_NAME" -x noctalia; then
+        warn "placement: noctalia is not running"
+    fi
+    if ! placement xdg-desktop-portal pgrep -u "$USER_NAME" -f -x /usr/libexec/xdg-desktop-portal; then
+        warn "placement: xdg-desktop-portal is not running"
+    fi
+    placement ghostty pgrep -u "$USER_NAME" -x ghostty || true
+
+    # --- portals ----------------------------------------------------------
+
+    report ""
+    report "== portals"
+    local portal_out portal_state portal_paths portal_requisite
+    local gtk_state wlr_state path_count
+    portal_out="$(systemctl --user show xdg-desktop-portal.service \
+        -p ActiveState -p DropInPaths -p Requisite 2>&1 || true)"
+    printf '%s\n' "$portal_out" | sed 's/^/    /' >>"$OUT_FILE"
+    portal_state="$(prop_value ActiveState "$portal_out")"
+    portal_paths="$(prop_value DropInPaths "$portal_out")"
+    portal_requisite="$(prop_value Requisite "$portal_out")"
+    gtk_state="$(systemctl --user show xdg-desktop-portal-gtk.service \
+        -p ActiveState --value 2>/dev/null || true)"
+    wlr_state="$(systemctl --user show xdg-desktop-portal-wlr.service \
+        -p ActiveState --value 2>/dev/null || true)"
+    report "    xdg-desktop-portal-gtk ActiveState=${gtk_state:-unknown}"
+    report "    xdg-desktop-portal-wlr ActiveState=${wlr_state:-unknown}"
+
+    path_count=0
+    if [ -n "$portal_paths" ]; then
+        path_count="$(wc -w <<<"$portal_paths")"
+    fi
+    if [ "$portal_state" = active ]; then
+        ok "portals: xdg-desktop-portal active ($path_count drop-in(s)); gtk ${gtk_state:-unknown}; wlr ${wlr_state:-unknown}"
+    else
+        warn "portals: xdg-desktop-portal is ${portal_state:-unknown}"
+    fi
+    case "$portal_requisite" in
+        *graphical-session.target*) ;;
+        *)
+            warn "portals: xdg-desktop-portal has no Requisite on graphical-session.target (Requisite='${portal_requisite:-empty}')"
+            ;;
+    esac
+    if [ "$gtk_state" != active ] && [ "$wlr_state" != active ]; then
+        warn "portals: no portal backend is active (gtk ${gtk_state:-unknown}, wlr ${wlr_state:-unknown})"
+    fi
+
+    # --- autostart --------------------------------------------------------
+
+    report ""
+    report "== autostart"
+    local autostart_all autostart_ran
+    autostart_all="$(systemctl --user list-units --all --no-pager --no-legend \
+        'app-*@autostart.service' 2>&1 || true)"
+    printf '%s\n' "$autostart_all" | sed 's/^/    /' >>"$OUT_FILE"
+    autostart_ran="$(printf '%s\n' "$autostart_all" |
+        awk '$3 == "active" || $3 == "activating" { print $1 }')"
+    if [ -z "$autostart_ran" ]; then
+        report "    no app-*@autostart.service unit ran"
+        if [ "$entry" = gimbal ]; then
+            warn "autostart: no autostart unit ran in the Gimbal session"
+        elif [ "$entry" = plain ]; then
+            ok "autostart: none ran under plain Mango"
+        fi
+    else
+        local unit result count
+        count=0
+        while IFS= read -r unit; do
+            [ -n "$unit" ] || continue
+            count=$((count + 1))
+            result="$(systemctl --user show "$unit" -p Result --value 2>/dev/null || true)"
+            report "    $unit: Result=${result:-unknown}"
+            if [ "$result" = failed ]; then
+                warn "autostart: $unit failed"
+            fi
+        done <<<"$autostart_ran"
+        if [ "$entry" = plain ]; then
+            warn "autostart: $count unit(s) ran under plain Mango"
+        else
+            ok "autostart: $count unit(s) ran"
+        fi
+    fi
+
+    # --- oomd -------------------------------------------------------------
+
+    report ""
+    report "== oomd"
+    if command -v oomctl >/dev/null 2>&1; then
+        local oom_out oom_rc oom_section oom_paths
+        oom_rc=0
+        oom_out="$(oomctl 2>&1)" || oom_rc=$?
+        oom_section="$(printf '%s\n' "$oom_out" |
+            sed -n '/^Memory Pressure Monitored CGroups:/,$p')"
+        printf '%s\n' "$oom_section" | sed 's/^/    /' >>"$OUT_FILE"
+        oom_paths="$(printf '%s\n' "$oom_section" |
+            grep -c '^[[:space:]]*Path: ' || true)"
+        if [ "$oom_rc" -eq 0 ]; then
+            ok "oomd: $oom_paths memory-pressure monitored cgroup(s)"
+        else
+            warn "oomd: oomctl failed (exit $oom_rc)"
+        fi
+    else
+        report "    oomctl not installed"
+        warn "oomd: oomctl is not installed"
+    fi
+
+    # --- journal ----------------------------------------------------------
+
+    report ""
+    report "== gimbal-session journal (this boot, since login)"
+    local login_ts journal_out journal_rc journal_bad bad_count
+    login_ts=""
+    if [ -n "$session_id" ]; then
+        login_ts="$(loginctl show-session "$session_id" -p Timestamp --value 2>/dev/null || true)"
+    fi
+    journal_rc=0
+    if [ -n "$login_ts" ]; then
+        journal_out="$(journalctl --user -b -t gimbal-session \
+            --since "$login_ts" --no-pager 2>&1)" || journal_rc=$?
+    else
+        journal_out="$(journalctl --user -b -t gimbal-session --no-pager 2>&1)" || journal_rc=$?
+    fi
+    printf '%s\n' "$journal_out" | sed 's/^/    /' >>"$OUT_FILE"
+    journal_bad="$(printf '%s\n' "$journal_out" |
+        grep -E 'gimbal-session: (warning|error):' || true)"
+    if [ -n "$journal_bad" ]; then
+        bad_count="$(wc -l <<<"$journal_bad")"
+        warn "journal: $bad_count gimbal-session warning/error line(s) since login"
+    elif [ "$journal_rc" -ne 0 ]; then
+        warn "journal: journalctl failed (exit $journal_rc)"
+    else
+        ok "journal: no gimbal-session warnings/errors since login"
+    fi
+
+    # --- summary ----------------------------------------------------------
+
+    {
+        printf '\n== summary\n'
+        printf '%s\n' "${SUMMARY[@]}"
+    } >>"$OUT_FILE"
+
+    printf '\n'
+    printf '%s\n' "${SUMMARY[@]}"
+    printf '\n%s: %d failure(s), %d warning(s)\n' \
+        "$OUT_FILE" "$FAILURES" "$WARNINGS"
+    if [ "$FAILURES" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Sourced by tests/login-check-test.sh; executed by Kyle and the agent.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
