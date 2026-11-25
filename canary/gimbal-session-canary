@@ -1477,6 +1477,16 @@ gate_install_version() {
         "/root/gimbal-gate/debs/${name}_${ver}_all.deb"
 }
 
+# A setup install is not one of the recorded scenarios, so surface apt's own
+# reason (and the hook's message) on stdout instead of losing it in `out`.
+gate_log_failure() {
+    local label=$1 out=$2 line
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        log "run-gate $label: $line"
+    done < <(tail -n 20 <<<"$out")
+}
+
 run_gate() {
     local out rc
     : > "$STATE_DIR/gate.txt"
@@ -1494,11 +1504,13 @@ run_gate() {
     out="$(gate_install_version "$GATE_WATCHED" 1 \
         --setenv=GIMBAL_SESSION_GATE=off 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ]; then
+        gate_log_failure "setup $GATE_WATCHED 1" "$out"
         die "run-gate setup: installing $GATE_WATCHED 1 failed"
     fi
     out="$(gate_install_version "$GATE_UNWATCHED" 1 \
         --setenv=GIMBAL_SESSION_GATE=off 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ]; then
+        gate_log_failure "setup $GATE_UNWATCHED 1" "$out"
         die "run-gate setup: installing $GATE_UNWATCHED 1 failed"
     fi
 
