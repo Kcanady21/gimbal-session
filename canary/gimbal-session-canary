@@ -1411,15 +1411,20 @@ install_staged_mango() {
 # the fail-open path.
 prepare_gate_packages() {
     local basedir="$SNAP/root/gimbal-gate"
-    local name ver dir deb
+    local name ver dir deb out rc
     rm -rf -- "$basedir"
+    # $basedir stays root-only; container root reaches it through the
+    # ownership mapping. Everything dpkg-deb inspects is explicitly 0755:
+    # the canary's umask is 0077, and dpkg-deb refuses a 0700 control dir.
     mkdir -p "$basedir/debs"
     for name in "$GATE_WATCHED" "$GATE_UNWATCHED"; do
         local versions=(1 2)
         [ "$name" = "$GATE_WATCHED" ] && versions=(1 2 3)
         for ver in "${versions[@]}"; do
             dir="$basedir/$name-$ver"
-            mkdir -p "$dir/DEBIAN" "$dir/usr/share/doc/$name"
+            install -d -m 0755 -o root -g root \
+                "$dir" "$dir/DEBIAN" "$dir/usr" "$dir/usr/share" \
+                "$dir/usr/share/doc" "$dir/usr/share/doc/$name"
             cat > "$dir/DEBIAN/control" <<CONTROL
 Package: $name
 Version: $ver
@@ -1431,9 +1436,16 @@ CONTROL
                 > "$dir/usr/share/doc/$name/README"
             chmod 0644 "$dir/DEBIAN/control" "$dir/usr/share/doc/$name/README"
             deb="$basedir/debs/${name}_${ver}_all.deb"
-            nspawn_run 120 /usr/bin/dpkg-deb --build --root-owner-group \
-                "${dir#"$SNAP"}" "${deb#"$SNAP"}" >> "$LOG_FILE" 2>&1 ||
+            rc=0
+            out="$(nspawn_run 120 /usr/bin/dpkg-deb --build --root-owner-group \
+                "${dir#"$SNAP"}" "${deb#"$SNAP"}" 2>&1)" || rc=$?
+            [ -z "$out" ] || printf '%s\n' "$out" >> "$LOG_FILE"
+            if [ "$rc" -ne 0 ]; then
+                while IFS= read -r line; do
+                    log "dpkg-deb: $line"
+                done < <(printf '%s\n' "$out" | tail -n 5)
                 die "cannot build the test package $name $ver"
+            fi
         done
     done
     log "built run-gate test packages: $GATE_WATCHED 1-3, $GATE_UNWATCHED 1-2"
