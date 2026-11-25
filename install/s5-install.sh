@@ -18,6 +18,7 @@ export LC_ALL=C
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SESSION_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 FILE_LIST="$SCRIPT_DIR/s5-files.txt"
+BINARY_SHA_FILE="$SCRIPT_DIR/s5-binary.sha256"
 UNITS_DEST="/usr/lib/systemd/user"
 SESSIONS_DEST="/usr/share/wayland-sessions"
 RELEASE_BIN="$SESSION_REPO/target/release/gimbal-session"
@@ -131,17 +132,32 @@ printf '    %s stays untouched\n' "$SESSIONS_DEST/mango.desktop"
 step "Checking the release binary is current and installing it"
 require_file "$RELEASE_BIN"
 require_file "$INSTALLED_BIN"
+require_file "$BINARY_SHA_FILE"
+expected_sha="$(sed -n '1p' "$BINARY_SHA_FILE" | tr -d '[:space:]')"
+if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'ERROR: %s does not contain one sha256 hash\n' "$BINARY_SHA_FILE" >&2
+    exit 1
+fi
 newer="$(find "$SESSION_REPO/src" "$SESSION_REPO/Cargo.lock" \
     -newer "$RELEASE_BIN" -print -quit)"
 if [ -n "$newer" ]; then
     printf 'ERROR: %s is older than %s\n' "$RELEASE_BIN" "$newer" >&2
-    printf 'Build it first: (cd %q && cargo build --release)\n' "$SESSION_REPO" >&2
+    printf 'Build it first: (cd %q && /usr/bin/cargo build --release)\n' "$SESSION_REPO" >&2
     exit 1
 fi
 old_sha="$(sha256sum "$INSTALLED_BIN" | cut -d' ' -f1)"
 new_sha="$(sha256sum "$RELEASE_BIN" | cut -d' ' -f1)"
 printf '    old %s: %s\n' "$INSTALLED_BIN" "$old_sha"
 printf '    new %s: %s\n' "$RELEASE_BIN" "$new_sha"
+printf '    pinned %s: %s\n' "$BINARY_SHA_FILE" "$expected_sha"
+if [ "$new_sha" != "$expected_sha" ]; then
+    printf 'ERROR: the release binary is not the reviewed build\n' >&2
+    printf '  release: %s\n' "$new_sha" >&2
+    printf '  pinned:  %s\n' "$expected_sha" >&2
+    printf 'Rebuild from this commit with: (cd %q && /usr/bin/cargo build --release)\n' \
+        "$SESSION_REPO" >&2
+    exit 1
+fi
 if [ -e "$BACKUP_BIN" ]; then
     printf '    keeping existing %s\n' "$BACKUP_BIN"
 else
