@@ -24,6 +24,11 @@ readonly OUT_DIR="${GIMBAL_LOGIN_CHECK_DIR:-$STATE_ROOT/gimbal-session/login-che
 OUT_FILE=""
 FAILURES=0
 WARNINGS=0
+SEAT_BACKEND=""
+SEAT_CARD_FDS=0
+SEAT_INPUT_FDS=0
+SEAT_SEATD=0
+SEAT_SS_MISSING=0
 
 report() { printf '%s\n' "$*" >>"$OUT_FILE"; }
 
@@ -92,6 +97,75 @@ placement() {
     cgroup="$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null || true)"
     report "    $label: pid $pid cgroup ${cgroup:-unreadable}"
     return 0
+}
+
+# Which seat backend Mango is using, without relying on libseat's info-level
+# journal line (Mango's default WLR_ERROR filters it out). A seatd client has
+# a Unix-socket connection to /run/seatd.sock; a logind client has instead the
+# DRM card and evdev fds it opened through the logind seat.
+seat_probe() {
+    local pid="$1" fd target seatd_inodes mango_inodes ino
+    local journal rc line
+    SEAT_CARD_FDS=0
+    SEAT_INPUT_FDS=0
+    SEAT_SEATD=0
+    SEAT_SS_MISSING=0
+
+    if [ -n "$pid" ] && [ -d "/proc/$pid/fd" ]; then
+        for fd in "/proc/$pid/fd"/*; do
+            target="$(readlink "$fd" 2>/dev/null || true)"
+            case "$target" in
+                /dev/dri/card*) SEAT_CARD_FDS=$((SEAT_CARD_FDS + 1)) ;;
+                /dev/input/event*) SEAT_INPUT_FDS=$((SEAT_INPUT_FDS + 1)) ;;
+            esac
+        done
+    fi
+    report "    /dev/dri/card* fds: $SEAT_CARD_FDS"
+    report "    /dev/input/event* fds: $SEAT_INPUT_FDS"
+
+    seatd_inodes=""
+    mango_inodes=""
+    if ! command -v ss >/dev/null 2>&1; then
+        SEAT_SS_MISSING=1
+        report "    ss: not installed"
+    elif [ -n "$pid" ]; then
+        seatd_inodes="$(ss -xp 2>/dev/null |
+            awk '$5 == "/run/seatd.sock" { print $6 }' | sort -u)"
+        mango_inodes="$(ss -xp 2>/dev/null |
+            grep -F "pid=$pid," | awk '{ print $6; print $8 }' | sort -u)"
+        while IFS= read -r ino; do
+            [ -n "$ino" ] || continue
+            if grep -qxF "$ino" <<<"$mango_inodes"; then
+                SEAT_SEATD=1
+                break
+            fi
+        done <<<"$seatd_inodes"
+    fi
+    report "    /run/seatd.sock connection: $([ "$SEAT_SEATD" -eq 1 ] && printf yes || printf no)"
+
+    # Keep libseat's own line in the report for comparison only. It is an
+    # info-level message and Mango's default log level (WLR_ERROR) drops it.
+    rc=0
+    journal="$(journalctl --user -b -u gimbal-mango.service --no-pager 2>&1)" || rc=$?
+    line="$(printf '%s\n' "$journal" |
+        grep -F "Seat opened with backend" | tail -n1 || true)"
+    report "    libseat 'Seat opened with backend' line: ${line:-not found}"
+
+    if [ "$SEAT_CARD_FDS" -eq 0 ]; then
+        SEAT_BACKEND=nocard
+    elif [ "$SEAT_SEATD" -eq 1 ]; then
+        SEAT_BACKEND=seatd
+    elif [ "$SEAT_SS_MISSING" -eq 1 ]; then
+        SEAT_BACKEND=ss-missing
+    elif [ "$SEAT_INPUT_FDS" -gt 0 ]; then
+        SEAT_BACKEND=logind
+    else
+        SEAT_BACKEND=unclear
+    fi
+    report "    backend: $SEAT_BACKEND"
+    if [ "$rc" -ne 0 ]; then
+        report "    journalctl for gimbal-mango.service exit: $rc"
+    fi
 }
 
 main() {
@@ -243,13 +317,18 @@ main() {
         fi
     fi
 
-    # --- seat proof (Gimbal only) ----------------------------------------
+    # --- seat proof (Gimbal only; backend probe on every entry) ----------
 
+    report ""
     if [ "$entry" = gimbal ]; then
-        report ""
         report "== seat proof (Gimbal)"
-        local main_pid proof_pid env_out p_session p_seat
-        local proof_cgroup expected_cgroup
+    else
+        report "== seat proof (report only; $entry)"
+    fi
+    local main_pid proof_pid env_out p_session p_seat
+    local proof_cgroup expected_cgroup
+    proof_pid="$mango_pid"
+    if [ "$entry" = gimbal ]; then
         main_pid="$(systemctl --user show gimbal-mango.service -p MainPID --value 2>/dev/null || true)"
         report "    gimbal-mango.service MainPID: ${main_pid:-unknown}"
         case "$main_pid" in
@@ -259,7 +338,15 @@ main() {
         if [ -n "$main_pid" ] && [ "$main_pid" != 0 ] && [ "$main_pid" != "$mango_pid" ]; then
             warn "seat proof: gimbal-mango MainPID $main_pid is not the Mango process $mango_pid"
         fi
+    fi
 
+    if [ -z "$proof_pid" ]; then
+        report "    no Mango process"
+    else
+        seat_probe "$proof_pid"
+    fi
+
+    if [ "$entry" = gimbal ]; then
         if [ -n "$proof_pid" ]; then
             env_out="$(tr '\0' '\n' <"/proc/$proof_pid/environ" 2>/dev/null |
                 grep -E '^(XDG_SESSION_ID|XDG_SEAT)=' || true)"
@@ -288,19 +375,23 @@ main() {
                 ;;
         esac
 
-        local seat_journal seat_rc seat_line
-        seat_rc=0
-        seat_journal="$(journalctl --user -b -u gimbal-mango.service --no-pager 2>&1)" || seat_rc=$?
-        seat_line="$(printf '%s\n' "$seat_journal" | grep -F "Seat opened with backend" | tail -n1 || true)"
-        report "    libseat line: ${seat_line:-not found}"
-        if [ -n "$seat_line" ]; then
-            ok "seat proof: libseat opened the seat ($seat_line)"
-        else
-            warn "seat proof: libseat 'Seat opened with backend' line not found"
-        fi
-        if [ "$seat_rc" -ne 0 ]; then
-            warn "seat proof: journalctl for gimbal-mango.service failed (exit $seat_rc)"
-        fi
+        case "$SEAT_BACKEND" in
+            logind)
+                ok "seat proof: logind backend (no seatd connection; $SEAT_CARD_FDS card fds, $SEAT_INPUT_FDS input fds)"
+                ;;
+            seatd)
+                warn "seat proof: seatd backend (Mango is connected to /run/seatd.sock)"
+                ;;
+            ss-missing)
+                warn "seat proof: ss is not installed; cannot rule out the seatd backend"
+                ;;
+            nocard)
+                fail "seat proof: no /dev/dri/card* fd on Mango"
+                ;;
+            *)
+                warn "seat proof: backend unclear ($SEAT_CARD_FDS card fds, $SEAT_INPUT_FDS input fds)"
+                ;;
+        esac
     fi
 
     # --- placement --------------------------------------------------------
@@ -410,6 +501,31 @@ main() {
     else
         report "    oomctl not installed"
         warn "oomd: oomctl is not installed"
+    fi
+
+    # --- start.log --------------------------------------------------------
+
+    report ""
+    report "== start.log (the start process's own lines)"
+    local state_root start_log start_bad start_count start_mode
+    state_root="${XDG_STATE_HOME:-$HOME/.local/state}"
+    start_log="$state_root/gimbal-session/start.log"
+    if [ -f "$start_log" ]; then
+        start_mode="$(stat -c %a "$start_log" 2>/dev/null || true)"
+        report "    $start_log (mode ${start_mode:-unknown})"
+        sed 's/^/    /' "$start_log" >>"$OUT_FILE" 2>/dev/null || report "    (cannot read start.log)"
+        start_bad="$(grep -E 'gimbal-session: (warning|error):' "$start_log" 2>/dev/null || true)"
+        if [ -n "$start_bad" ]; then
+            start_count="$(wc -l <<<"$start_bad")"
+            warn "start.log: $start_count warning/error line(s)"
+        else
+            ok "start.log: no warnings/errors"
+        fi
+    else
+        report "    $start_log: not present"
+        if [ "$entry" = gimbal ]; then
+            warn "start.log: not present for a Gimbal start"
+        fi
     fi
 
     # --- journal ----------------------------------------------------------

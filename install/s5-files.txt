@@ -1,0 +1,13 @@
+# The files S5 installs, relative to the gimbal-session repository root.
+# Both install/s5-install.sh and install/s5-uninstall.sh read this list.
+# Lines starting with # and blank lines are ignored.
+data/wayland-sessions/gimbal.desktop
+units/app-graphical.slice
+units/background-graphical.slice
+units/gimbal-session-pre.target
+units/gimbal-session.target
+units/protonplus.service.d/50-gimbal-session.conf
+units/session-graphical.slice
+units/session.slice.d/50-gimbal-session.conf
+units/xdg-desktop-portal-gtk.service.d/50-gimbal-session.conf
+units/xdg-desktop-portal.service.d/50-gimbal-session.conf

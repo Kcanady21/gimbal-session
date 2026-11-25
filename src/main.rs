@@ -116,6 +116,8 @@ fn process_alive(id: &ProcessId) -> bool {
 // start
 
 fn cmd_start() -> ExitCode {
+    let marker = fallback::state_path();
+    logging::start_log(&marker);
     let cfg = load_config();
     logging::info(&format!(
         "compositor argv: {}",
@@ -195,7 +197,6 @@ fn cmd_start() -> ExitCode {
     // 3. After two consecutive failures of the same compositor, go straight to
     // fallback. A different binary identity (a rebuilt or updated Mango) earns
     // one more managed attempt.
-    let marker = fallback::state_path();
     let identity = FileIdentity::of(&cfg.compositor_path);
     let state = fallback::read(&marker);
     if state.should_skip_managed(identity.as_ref()) {

@@ -1,24 +1,27 @@
 #!/bin/bash
-# S5 install: the systemd user units, their drop-ins, and the "Gimbal" session
-# entry. Kyle runs this with sudo.
+# S5 install: the systemd user units, their drop-ins, the "Gimbal" session
+# entry, and the S5 gimbal-session binary (which adds start.log). Kyle runs
+# this with sudo.
 #
 #   sudo ./install/s5-install.sh            install
 #   sudo ./install/s5-install.sh --dry-run  print only, change nothing
 #
-# It installs every file under units/ into /usr/lib/systemd/user, keeping the
-# drop-in directories, and data/wayland-sessions/gimbal.desktop into
-# /usr/share/wayland-sessions.
+# The file list is install/s5-files.txt; the uninstall reads the same list.
+# Units go to /usr/lib/systemd/user (dirs 0755, files 0644, root:root); the
+# session entry goes to /usr/share/wayland-sessions/gimbal.desktop (0644).
 #
 # It never runs systemctl, daemon-reload or loginctl, and never touches
-# /etc/greetd, /etc/pam.d, ~/.config, /usr/bin/mango or mango.desktop. The S4
-# pieces (gimbal-session, apt-gate, the hook, gimbal, mango-update, the canary)
-# stay s4-install.sh's job.
+# /etc/greetd, /etc/pam.d, ~/.config, /usr/bin/mango or mango.desktop.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SESSION_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+FILE_LIST="$SCRIPT_DIR/s5-files.txt"
 UNITS_DEST="/usr/lib/systemd/user"
 SESSIONS_DEST="/usr/share/wayland-sessions"
+RELEASE_BIN="$SESSION_REPO/target/release/gimbal-session"
+INSTALLED_BIN="/usr/bin/gimbal-session"
+BACKUP_BIN="/usr/bin/gimbal-session.pre-s5"
 DRY=0
 
 usage() {
@@ -56,17 +59,17 @@ require_root() {
 }
 
 refuse_dirty() {
-    local repo="$1" changes
-    if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
-        printf 'ERROR: %s is not a git repository\n' "$repo" >&2
+    local changes
+    if ! git -C "$SESSION_REPO" rev-parse --git-dir >/dev/null 2>&1; then
+        printf 'ERROR: %s is not a git repository\n' "$SESSION_REPO" >&2
         exit 1
     fi
-    changes="$(git -C "$repo" status --porcelain --untracked-files=no)"
+    changes="$(git -C "$SESSION_REPO" status --porcelain --untracked-files=no)"
     if [ -n "$changes" ]; then
-        printf 'ERROR: %s has uncommitted changes:\n%s\n' "$repo" "$changes" >&2
+        printf 'ERROR: %s has uncommitted changes:\n%s\n' "$SESSION_REPO" "$changes" >&2
         exit 1
     fi
-    printf '    %s at %s\n' "$repo" "$(git -C "$repo" rev-parse --short HEAD)"
+    printf '    %s at %s\n' "$SESSION_REPO" "$(git -C "$SESSION_REPO" rev-parse --short HEAD)"
 }
 
 require_file() {
@@ -76,53 +79,89 @@ require_file() {
     fi
 }
 
+read_list() {
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e '/^#/d' -e '/^$/d' "$FILE_LIST"
+}
+
+dest_for() {
+    case "$1" in
+        units/*) printf '%s/%s' "$UNITS_DEST" "${1#units/}" ;;
+        data/wayland-sessions/gimbal.desktop) printf '%s/gimbal.desktop' "$SESSIONS_DEST" ;;
+        *) return 1 ;;
+    esac
+}
+
 require_root
 step "Checking the repository is clean and committed"
 refuse_dirty "$SESSION_REPO"
 
-step "Checking /usr/bin/gimbal-session is the release build"
-require_file "$SESSION_REPO/target/release/gimbal-session"
-require_file /usr/bin/gimbal-session
-repo_sha="$(sha256sum "$SESSION_REPO/target/release/gimbal-session" | cut -d' ' -f1)"
-installed_sha="$(sha256sum /usr/bin/gimbal-session | cut -d' ' -f1)"
-if [ "$repo_sha" != "$installed_sha" ]; then
-    printf 'ERROR: /usr/bin/gimbal-session differs from the release build\n' >&2
-    printf '  installed: %s\n' "$installed_sha" >&2
-    printf '  release:   %s\n' "$repo_sha" >&2
-    printf 'Part A changes no Rust code, so this script will not replace the binary.\n' >&2
-    printf 'Install the S4 release first: sudo %s/s4-install.sh\n' "$SCRIPT_DIR" >&2
+step "Checking the S5 file list"
+require_file "$FILE_LIST"
+mapfile -t listed_files < <(read_list)
+if [ "${#listed_files[@]}" -eq 0 ]; then
+    printf 'ERROR: %s lists no files\n' "$FILE_LIST" >&2
     exit 1
 fi
-printf '    sha256 %s\n' "$repo_sha"
+for file in "${listed_files[@]}"; do
+    require_file "$SESSION_REPO/$file"
+    if ! dest_for "$file" >/dev/null; then
+        printf 'ERROR: %s has no install destination for %s\n' "$FILE_LIST" "$file" >&2
+        exit 1
+    fi
+done
 
-step "Checking the existing Mango entry and the Gimbal entry source"
+actual_units="$(find "$SESSION_REPO/units" -type f -printf '%P\n' | sort)"
+listed_units="$(printf '%s\n' "${listed_files[@]}" | sed -n 's|^units/||p' | sort)"
+if [ "$actual_units" != "$listed_units" ]; then
+    printf 'ERROR: units/ and %s disagree\n' "$FILE_LIST" >&2
+    printf 'Only in units/:\n' >&2
+    comm -23 <(printf '%s\n' "$actual_units") <(printf '%s\n' "$listed_units") >&2 || true
+    printf 'Only in the list:\n' >&2
+    comm -13 <(printf '%s\n' "$actual_units") <(printf '%s\n' "$listed_units") >&2 || true
+    exit 1
+fi
+printf '    %d files, %d unit files\n' "${#listed_files[@]}" "$(printf '%s\n' "$listed_units" | wc -l)"
+
+step "Checking the existing Mango entry stays untouched"
 require_file "$SESSIONS_DEST/mango.desktop"
-require_file "$SESSION_REPO/data/wayland-sessions/gimbal.desktop"
 printf '    %s stays untouched\n' "$SESSIONS_DEST/mango.desktop"
+
+step "Checking the release binary is current and installing it"
+require_file "$RELEASE_BIN"
+require_file "$INSTALLED_BIN"
+newer="$(find "$SESSION_REPO/src" "$SESSION_REPO/Cargo.lock" \
+    -newer "$RELEASE_BIN" -print -quit)"
+if [ -n "$newer" ]; then
+    printf 'ERROR: %s is older than %s\n' "$RELEASE_BIN" "$newer" >&2
+    printf 'Build it first: (cd %q && cargo build --release)\n' "$SESSION_REPO" >&2
+    exit 1
+fi
+old_sha="$(sha256sum "$INSTALLED_BIN" | cut -d' ' -f1)"
+new_sha="$(sha256sum "$RELEASE_BIN" | cut -d' ' -f1)"
+printf '    old %s: %s\n' "$INSTALLED_BIN" "$old_sha"
+printf '    new %s: %s\n' "$RELEASE_BIN" "$new_sha"
+if [ -e "$BACKUP_BIN" ]; then
+    printf '    keeping existing %s\n' "$BACKUP_BIN"
+else
+    do_cmd install -m 0755 -o root -g root "$INSTALLED_BIN" "$BACKUP_BIN"
+fi
+do_cmd install -m 0755 -o root -g root "$RELEASE_BIN" "$INSTALLED_BIN"
 
 step "Creating the install directories"
 do_cmd install -d -m 0755 -o root -g root "$UNITS_DEST"
 do_cmd install -d -m 0755 -o root -g root "$SESSIONS_DEST"
-
-step "Installing the user units and their drop-in directories"
-mapfile -t unit_dirs < <(find "$SESSION_REPO/units" -mindepth 1 -type d -printf '%P\n' | sort)
+mapfile -t unit_dirs < <(printf '%s\n' "${listed_files[@]}" |
+    sed -n 's|^units/\(.*\)/[^/]*$|\1|p' | sort -u)
 for dir in "${unit_dirs[@]}"; do
     do_cmd install -d -m 0755 -o root -g root "$UNITS_DEST/$dir"
 done
 
-mapfile -t unit_files < <(find "$SESSION_REPO/units" -type f -printf '%P\n' | sort)
-if [ "${#unit_files[@]}" -eq 0 ]; then
-    printf 'ERROR: no files found under %s/units\n' "$SESSION_REPO" >&2
-    exit 1
-fi
-for file in "${unit_files[@]}"; do
-    do_cmd install -m 0644 -o root -g root "$SESSION_REPO/units/$file" "$UNITS_DEST/$file"
+step "Installing the files from s5-files.txt"
+for file in "${listed_files[@]}"; do
+    dest="$(dest_for "$file")"
+    do_cmd install -m 0644 -o root -g root "$SESSION_REPO/$file" "$dest"
 done
-
-step "Installing the Gimbal session entry next to Mango"
-do_cmd install -m 0644 -o root -g root \
-    "$SESSION_REPO/data/wayland-sessions/gimbal.desktop" \
-    "$SESSIONS_DEST/gimbal.desktop"
 
 if [ "$DRY" = 1 ]; then
     printf '\nDry run complete; nothing was changed.\n'
@@ -131,19 +170,12 @@ fi
 
 step "Installed file checksums (installed vs repository)"
 while IFS= read -r file; do
-    installed="$UNITS_DEST/$file"
-    repository="$SESSION_REPO/units/$file"
-    printf '  %s  %s\n' "$(sha256sum "$installed" | cut -d' ' -f1)" "$installed"
-    printf '  %s  %s (repo)\n' "$(sha256sum "$repository" | cut -d' ' -f1)" "$repository"
-done < <(find "$SESSION_REPO/units" -type f -printf '%P\n' | sort)
-printf '  %s  %s\n' \
-    "$(sha256sum "$SESSIONS_DEST/gimbal.desktop" | cut -d' ' -f1)" \
-    "$SESSIONS_DEST/gimbal.desktop"
-printf '  %s  %s (repo)\n' \
-    "$(sha256sum "$SESSION_REPO/data/wayland-sessions/gimbal.desktop" | cut -d' ' -f1)" \
-    "$SESSION_REPO/data/wayland-sessions/gimbal.desktop"
+    dest="$(dest_for "$file")"
+    printf '  %s  %s\n' "$(sha256sum "$dest" | cut -d' ' -f1)" "$dest"
+    printf '  %s  %s (repo)\n' "$(sha256sum "$SESSION_REPO/$file" | cut -d' ' -f1)" "$SESSION_REPO/$file"
+done < <(read_list)
 
-printf '\nS5 session files are installed. Reboot before the first login:\n'
+printf '\nS5 is installed. Reboot before the first login:\n'
 printf '  the user manager runs from boot (Linger=yes), so a reboot loads the\n'
 printf '  new units without a daemon-reload on the live session.\n'
 printf 'Then log in with "Mango" first, run tools/login-check, and only then try "Gimbal".\n'
