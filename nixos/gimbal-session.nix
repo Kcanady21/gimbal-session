@@ -25,6 +25,18 @@ let
     "xdg-desktop-portal-gtk.service" = ../units/xdg-desktop-portal-gtk.service.d/50-gimbal-session.conf;
     "protonplus.service" = ../units/protonplus.service.d/50-gimbal-session.conf;
   };
+
+  # S2's durable oomd fix (notes/S2.md section 2.4). The user manager's root
+  # slice has the same cgroup path as the system's user@.service, so unless
+  # BOTH managers report `kill` for it, the user-side `auto` update removes
+  # oomd's monitored entry. NixOS's systemd.oomd.enableUserSlices cannot do
+  # this: its user unit is named `slice`, which writes slice.d/overrides.conf
+  # instead of -.slice.d/. Do it explicitly on both sides.
+  oomdSlice = ''
+    [Slice]
+    ManagedOOMMemoryPressure=kill
+    ManagedOOMMemoryPressureLimit=50%
+  '';
 in
 {
   options.gimbal.session = {
@@ -66,6 +78,14 @@ in
       fallback.path = ${cfg.compositor}/bin/mango
     '';
 
+    # nixpkgs already defines this upstream template (with LOCALE_ARCHIVE),
+    # so merge into its serviceConfig rather than replacing its text. The
+    # default asDropinIfExists writes user@.service.d/overrides.conf.
+    systemd.services."user@".serviceConfig = {
+      ManagedOOMMemoryPressure = "kill";
+      ManagedOOMMemoryPressureLimit = "50%";
+    };
+
     systemd.user.units =
       lib.mapAttrs (_: path: { text = builtins.readFile path; }) units
       // lib.mapAttrs
@@ -73,15 +93,16 @@ in
           text = builtins.readFile path;
           overrideStrategy = "asDropin";
         })
-        dropIns;
+        dropIns
+      // {
+        "-.slice" = {
+          text = oomdSlice;
+          overrideStrategy = "asDropin";
+        };
+      };
 
-    # oomd (see the N3 report). NixOS enables systemd-oomd but leaves every
-    # slice switch off, so oomd monitors nothing. Enabling user slices puts a
-    # `kill` drop-in on the user manager's root slice, which is the S2 fix for
-    # the shared cgroup path: the system and user managers then report the
-    # same mode for /user.slice/user-1000.slice/user@1000.service. Mango keeps
-    # ManagedOOMPreference=avoid from compositor/mango.rs, so oomd picks an
-    # app scope before the compositor.
-    systemd.oomd.enableUserSlices = true;
+    # Mango keeps ManagedOOMPreference=avoid from compositor/mango.rs and sits
+    # in session.slice, so oomd prefers an app scope over the compositor. See
+    # the N3 report for the full S2 root-slice analysis.
   };
 }
