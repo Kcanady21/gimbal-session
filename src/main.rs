@@ -105,12 +105,53 @@ fn process_alive(id: &ProcessId) -> bool {
 // ---------------------------------------------------------------------------
 // start
 
+/// What a bad binary path means for `start` (design §7.2 / R3).
+///
+/// A missing or unusable compositor with a usable fallback is a failure
+/// *before* readiness: mark it and `exec` the fallback, exactly as a readiness
+/// failure does. If the fallback is unusable there is nothing safe to fall back
+/// to, so `start` keeps the clean "configuration error" exit it always used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartPaths {
+    Ready,
+    UseFallback(String),
+    ConfigError(String),
+}
+
+fn check_start_paths(cfg: &Config) -> StartPaths {
+    // The combined validator is the fast path and keeps the "both paths must
+    // be configured" rule in one place. Only on failure do we need to know
+    // which one is bad, to decide whether a safe fallback still exists.
+    if let Err(err) = cfg.validate_binary_paths() {
+        let compositor = Config::validate_binary_path("compositor.path", &cfg.compositor_path);
+        let fallback = Config::validate_binary_path("fallback.path", &cfg.fallback_path);
+        return match (compositor, fallback) {
+            // Only the compositor is bad: the fallback can still run the login.
+            (Err(reason), Ok(())) => StartPaths::UseFallback(reason),
+            (Ok(()), Err(reason)) => StartPaths::ConfigError(reason),
+            // Both are bad: report the compositor first, as the old combined
+            // validation did, and exit cleanly.
+            (Err(reason), Err(_)) => StartPaths::ConfigError(reason),
+            (Ok(()), Ok(())) => StartPaths::ConfigError(err),
+        };
+    }
+    StartPaths::Ready
+}
+
 fn cmd_start() -> ExitCode {
     let marker = fallback::state_path();
     logging::start_log(&marker);
     let cfg = load_config();
-    if let Err(err) = cfg.validate_binary_paths() {
-        return failure(&format!("configuration error: {err}"));
+    match check_start_paths(&cfg) {
+        StartPaths::Ready => {}
+        StartPaths::UseFallback(reason) => {
+            // Only compositor.path is invalid. Log the reason and take the
+            // same path as a readiness failure (teardown, marker, exec).
+            return start_failed(&cfg, &format!("configuration error: {reason}"));
+        }
+        StartPaths::ConfigError(reason) => {
+            return failure(&format!("configuration error: {reason}"));
+        }
     }
     logging::info(&format!(
         "compositor argv: {}",
@@ -1168,6 +1209,83 @@ fn cmd_status() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    /// A real, executable file that `validate_binary_path` will accept.
+    fn executable(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gimbal-start-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/true\n").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[test]
+    fn good_paths_are_ready() {
+        let exe = executable("mango-good");
+        let cfg = Config {
+            compositor_path: exe.clone(),
+            fallback_path: exe.clone(),
+            ..Default::default()
+        };
+        assert_eq!(check_start_paths(&cfg), StartPaths::Ready);
+        std::fs::remove_file(&exe).unwrap();
+    }
+
+    #[test]
+    fn bad_compositor_with_good_fallback_uses_the_fallback_path() {
+        let exe = executable("mango-fallback");
+        let cfg = Config {
+            compositor_path: exe.with_file_name("absent-mango"),
+            fallback_path: exe.clone(),
+            ..Default::default()
+        };
+        match check_start_paths(&cfg) {
+            StartPaths::UseFallback(reason) => {
+                assert!(reason.contains("compositor.path"), "{reason}");
+                assert!(!reason.contains("fallback.path"), "{reason}");
+            }
+            other => panic!("expected the fallback path, got {other:?}"),
+        }
+        std::fs::remove_file(&exe).unwrap();
+    }
+
+    #[test]
+    fn bad_fallback_is_a_clean_configuration_error() {
+        let exe = executable("mango-compositor");
+        let cfg = Config {
+            compositor_path: exe.clone(),
+            fallback_path: exe.with_file_name("absent-fallback"),
+            ..Default::default()
+        };
+        match check_start_paths(&cfg) {
+            StartPaths::ConfigError(reason) => {
+                assert!(reason.contains("fallback.path"), "{reason}");
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+        std::fs::remove_file(&exe).unwrap();
+    }
+
+    #[test]
+    fn both_bad_is_a_clean_configuration_error() {
+        let cfg = Config {
+            compositor_path: PathBuf::from("/nonexistent/gimbal-test-mango"),
+            fallback_path: PathBuf::from("/nonexistent/gimbal-test-fallback"),
+            ..Default::default()
+        };
+        match check_start_paths(&cfg) {
+            // The compositor is still reported first, as before.
+            StartPaths::ConfigError(reason) => {
+                assert!(reason.contains("compositor.path"), "{reason}");
+            }
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn autostart_inactive_with_a_queued_job_is_starting() {

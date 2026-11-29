@@ -89,6 +89,34 @@ pub fn is_valid_env_name(name: &str) -> bool {
 }
 
 impl Config {
+    /// Validate one configured binary. Kept separate from
+    /// [`Self::validate_binary_paths`] so `start` can tell an unusable
+    /// compositor apart from an unusable fallback (design §7.2 / R3).
+    pub fn validate_binary_path(key: &str, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err(format!(
+                "no {key} configured; set it to a store path in {ETC_CONFIG}"
+            ));
+        }
+        let meta = std::fs::metadata(path).map_err(|err| format!(
+            "{key} {} does not exist or cannot be read: {err}; set it in {ETC_CONFIG}",
+            path.display()
+        ))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "{key} {} is not a regular file; set it in {ETC_CONFIG}",
+                path.display()
+            ));
+        }
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "{key} {} is not executable; set it in {ETC_CONFIG}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Fail before touching the user manager when a configured binary is
     /// missing. There is no `/usr/bin/mango` on NixOS, so an unconfigured or
     /// stale path must say what to fix instead of failing later with an
@@ -98,27 +126,7 @@ impl Config {
             ("compositor.path", &self.compositor_path),
             ("fallback.path", &self.fallback_path),
         ] {
-            if path.as_os_str().is_empty() {
-                return Err(format!(
-                    "no {key} configured; set it to a store path in {ETC_CONFIG}"
-                ));
-            }
-            let meta = std::fs::metadata(path).map_err(|err| format!(
-                "{key} {} does not exist or cannot be read: {err}; set it in {ETC_CONFIG}",
-                path.display()
-            ))?;
-            if !meta.is_file() {
-                return Err(format!(
-                    "{key} {} is not a regular file; set it in {ETC_CONFIG}",
-                    path.display()
-                ));
-            }
-            if meta.permissions().mode() & 0o111 == 0 {
-                return Err(format!(
-                    "{key} {} is not executable; set it in {ETC_CONFIG}",
-                    path.display()
-                ));
-            }
+            Self::validate_binary_path(key, path)?;
         }
         Ok(())
     }
