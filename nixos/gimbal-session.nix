@@ -56,8 +56,10 @@ in
       description = ''
         Mango package providing bin/mango. Its store path is written to
         /etc/gimbal-session/config as both compositor.path and fallback.path.
-        Plain Mango's own `mango.desktop` entry is left registered as the
-        fallback login.
+        Gimbal is the only login: Gimbal OS sets programs.mango.addLoginEntry
+        to false, so no separate `mango.desktop` entry is registered. The
+        fallback is the in-session one (design section 7.2): when the managed
+        start fails before readiness, `start` execs this same binary directly.
       '';
     };
   };
@@ -65,9 +67,10 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
 
-    # Registers gimbal.desktop (Exec=$out/bin/gimbal-session start) alongside
-    # the Mango fork's mango.desktop. `installedSessions` requires
-    # passthru.providedSessions to match the .desktop basename.
+    # Registers gimbal.desktop (Exec=$out/bin/gimbal-session start) as the
+    # only session entry — plain Mango's login entry is gone (R5), and the
+    # in-session fallback needs no .desktop file. `installedSessions`
+    # requires passthru.providedSessions to match the .desktop basename.
     services.displayManager.sessionPackages = [ cfg.package ];
 
     # NixOS has no /usr/bin/mango. Both paths must be absolute store paths;

@@ -3,8 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    # The Mango fork. Supplies the default compositor package for the module
-    # (and the fallback login is plain Mango's own session entry).
+    # The Mango fork. Supplies the default compositor package for the module.
+    # Gimbal is the only login; the fallback is the in-session one, which
+    # execs this same binary without a separate session entry.
     mango = {
       url = "github:Kcanady21/mango/local/group-drag";
       inputs.nixpkgs.follows = "nixpkgs";
