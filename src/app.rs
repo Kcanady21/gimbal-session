@@ -458,6 +458,15 @@ mod tests {
         }
     }
 
+    /// An absolute, executable command that exists in any build sandbox.
+    /// The old `/bin/sleep` is not present in a Nix build.
+    fn test_command() -> String {
+        std::env::current_exe()
+            .expect("own test executable")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn escapes_dashes_and_slashes() {
         assert_eq!(escape_component("foo-bar"), "foo\\x2dbar");
@@ -488,7 +497,7 @@ mod tests {
                 "--name".into(),
                 "sleeper".into(),
                 "--".into(),
-                "/bin/sleep".into(),
+                test_command(),
                 "30".into(),
                 "a b;c".into(),
             ],
@@ -514,7 +523,7 @@ mod tests {
             &[
                 "--background".into(),
                 "--".into(),
-                "/bin/sleep".into(),
+                test_command(),
                 "1".into(),
             ],
             &scope,
@@ -531,21 +540,21 @@ mod tests {
     fn scope_failure_still_execs() {
         let exec = RecordingExec::new(io::ErrorKind::NotFound);
         let code = run_with(
-            &["--".into(), "/bin/sleep".into(), "1".into()],
+            &["--".into(), test_command(), "1".into()],
             &FailingScope,
             &exec,
         );
         assert_eq!(code, ExitCode::from(127));
         assert_eq!(
             exec.program.borrow().as_deref(),
-            Some(Path::new("/bin/sleep"))
+            Some(Path::new(&test_command()))
         );
     }
 
     #[test]
     fn listen_names_are_stripped() {
         let exec = RecordingExec::new(io::ErrorKind::PermissionDenied);
-        let code = run_with(&["--".into(), "/bin/sleep".into()], &SuccessScope, &exec);
+        let code = run_with(&["--".into(), test_command()], &SuccessScope, &exec);
         assert_eq!(code, ExitCode::from(126));
         assert_eq!(
             exec.strip.borrow().as_deref(),
@@ -564,12 +573,12 @@ mod tests {
     fn exit_codes_distinguish_missing_and_not_executable() {
         let missing = RecordingExec::new(io::ErrorKind::NotFound);
         assert_eq!(
-            run_with(&["--".into(), "/bin/sleep".into()], &SuccessScope, &missing),
+            run_with(&["--".into(), test_command()], &SuccessScope, &missing),
             ExitCode::from(127)
         );
         let denied = RecordingExec::new(io::ErrorKind::PermissionDenied);
         assert_eq!(
-            run_with(&["--".into(), "/bin/sleep".into()], &SuccessScope, &denied),
+            run_with(&["--".into(), test_command()], &SuccessScope, &denied),
             ExitCode::from(126)
         );
     }
