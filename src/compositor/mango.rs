@@ -11,8 +11,10 @@ use zbus::Variant;
 
 use crate::units;
 
-/// Absolute path of the installed binary. Overridable only at build time, so
-/// the canary build can point at its own install path. Never a PATH lookup.
+/// Absolute path of the installed binary. Overridable only at build time: the
+/// Nix package sets `GIMBAL_SESSION_FINALIZE` to `$out/bin/gimbal-session`
+/// (NixOS has no `/usr/bin`), and the Ubuntu canary build used it to point at
+/// its own install path. Never a PATH lookup.
 pub const FINALIZE_PATH: &str = match option_env!("GIMBAL_SESSION_FINALIZE") {
     Some(path) => path,
     None => "/usr/bin/gimbal-session",

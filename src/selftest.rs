@@ -1,14 +1,17 @@
-//! Contract tests 1–5 and 7–10 from design section 6.3, run against the live
-//! user manager. Test 10 is the static greetd, session-entry and PAM check;
-//! it reads files and starts nothing.
+//! The session-core contract tests from design section 6.3, run against the
+//! live user manager: logind, readiness/finalize, compositor isolation,
+//! environment restore, target graph, app scopes/slices/oomd/autostart,
+//! crash-safe teardown and the fallback rule. The static greetd/PAM walk
+//! (old test 10) belonged to the update gate and is gone; on NixOS the
+//! greeter login path is covered by the flake's `nixosTest` instead.
 //!
 //! This is destructive by nature, so it refuses to run unless
-//! `/etc/gimbal-session/selftest-allowed` exists. Only the canary's throwaway
-//! snapshot has that file.
+//! `/etc/gimbal-session/selftest-allowed` exists. A dedicated test host (the
+//! canary on Ubuntu, the NixOS test VM here) creates that file; a desktop
+//! session never does.
 
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -69,7 +72,7 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("gimbal-session selftest: contract tests 1-10");
+    println!("gimbal-session selftest: session-core contract tests");
     let headless = match ensure_headless() {
         Ok(previous) => previous,
         Err(err) => {
@@ -85,7 +88,7 @@ pub fn run() -> ExitCode {
     }
 
     type TestFn = fn() -> Result<(), String>;
-    let tests: [(&str, TestFn); 14] = [
+    let tests: [(&str, TestFn); 13] = [
         ("1 logind sessions", test_logind),
         ("2 readiness and finalize", test_readiness),
         ("3 Mango leaves session alone", test_mango_isolated),
@@ -99,7 +102,6 @@ pub fn run() -> ExitCode {
         ("7 SIGKILL start", test_kill_start),
         ("8 SIGKILL Mango", test_kill_mango),
         ("9 fallback", test_fallback),
-        ("10 greetd", test_greetd),
     ];
 
     let mut failed = 0;
@@ -210,7 +212,8 @@ fn cfg() -> config::Config {
     cfg
 }
 
-/// The canary has no DRM output; Mango must run on wlroots' headless backend.
+/// The test host has no DRM output; Mango must run on wlroots' headless backend
+/// (the NixOS VM test uses Mesa's llvmpipe the same way).
 /// These are put in the user manager environment for the duration of the test
 /// and removed afterwards. The render node is pinned as well, so wlroots
 /// cannot search `/dev/dri` and pick a different one.
@@ -335,7 +338,7 @@ fn test_logind() -> Result<(), String> {
     let check = logind::check(&conn)?;
     if check.conflicts.is_empty() {
         return Err(
-            "no other live graphical session was detected; the canary must create one".into(),
+            "no other live graphical session was detected; the test host must create one".into(),
         );
     }
     println!(
@@ -583,14 +586,14 @@ fn test_target_graph() -> Result<(), String> {
     let manager = Manager::connect().map_err(|e| format!("user manager: {e}"))?;
 
     // The shipped portal drop-in must be loaded. Start it before the session:
-    // Requisite=graphical-session.target makes that fail at once. The canary
+    // Requisite=graphical-session.target makes that fail at once. The test host
     // installs a stub unit with the same name when the real portal is absent,
     // so the drop-in is always measured.
     let portal_stub = Path::new(PORTAL_STUB_MARKER).is_file();
     // Load the unit and read Requisite through the returned object path.
     // GetUnit only sees units systemd already has in memory, and a start
     // refused by Requisite leaves an inactive unit that systemd collects
-    // again (observed in the S4 canary).
+    // again (observed in the S4 test run).
     let portal_object = manager.load_unit(PORTAL_UNIT)?;
     let requisite = manager.unit_requisite_at(&portal_object)?;
     let started = Instant::now();
@@ -752,24 +755,6 @@ fn test_fallback() -> Result<(), String> {
     let _ = std::fs::remove_file(&recorder_log);
     let _ = std::fs::remove_file(&marker);
     result
-}
-
-// ---------------------------------------------------------------------------
-// 10: greetd config, session entries and PAM
-
-fn test_greetd() -> Result<(), String> {
-    let report = crate::greetd::check()?;
-    println!(
-        "  greetd config: {} ({})",
-        report.config_path.display(),
-        report.config_source
-    );
-    for entry in &report.session_entries {
-        println!("  {entry}");
-    }
-    println!("  PAM chain: {}", report.pam_chain.join(" -> "));
-    println!("  pam_systemd.so: {}", report.pam_module.display());
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1669,15 +1654,6 @@ fn wait_clean(timeout: Duration) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-}
-
-/// Kept for the canary's benefit: the fixture scripts must not be writable by
-/// the test user. This is a sanity check, not a hard requirement.
-#[allow(dead_code)]
-fn fixtures_are_root_owned() -> bool {
-    std::fs::metadata(FIXTURE_DIR)
-        .map(|meta| meta.uid() == 0)
-        .unwrap_or(false)
 }
 
 /// Part C probe for `ExtraFileDescriptors=` on `StartTransientUnit` (r1 B9).

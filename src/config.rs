@@ -5,6 +5,7 @@
 //! defaults are used. A bad config must never block login.
 
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,7 +45,14 @@ pub const DENYLIST: &[&str] = &[
     "LISTEN_PIDFDID",
 ];
 
-pub const SYSTEM_CONFIG: &str = "/usr/share/gimbal-session/config";
+/// The config shipped with the package. The Nix package points this at its own
+/// `$out/share/gimbal-session/config` at build time; the built-in value is the
+/// Ubuntu source-build default. Neither is required: the NixOS module writes
+/// [`ETC_CONFIG`], which is the path that matters there.
+pub const SYSTEM_CONFIG: &str = match option_env!("GIMBAL_SESSION_SYSTEM_CONFIG") {
+    Some(path) => path,
+    None => "/usr/share/gimbal-session/config",
+};
 pub const ETC_CONFIG: &str = "/etc/gimbal-session/config";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +69,11 @@ impl Default for Config {
         Self {
             env_allow: Vec::new(),
             ready_timeout: Duration::from_secs(20),
-            compositor_path: PathBuf::from("/usr/bin/mango"),
-            fallback_path: PathBuf::from("/usr/bin/mango"),
+            // No compiled-in compositor. NixOS has no /usr/bin/mango; the
+            // module writes both paths to ETC_CONFIG. validate_binary_paths()
+            // turns a missing config into a clear error at `start`.
+            compositor_path: PathBuf::new(),
+            fallback_path: PathBuf::new(),
         }
     }
 }
@@ -78,6 +89,40 @@ pub fn is_valid_env_name(name: &str) -> bool {
 }
 
 impl Config {
+    /// Fail before touching the user manager when a configured binary is
+    /// missing. There is no `/usr/bin/mango` on NixOS, so an unconfigured or
+    /// stale path must say what to fix instead of failing later with an
+    /// opaque systemd "no such file" error.
+    pub fn validate_binary_paths(&self) -> Result<(), String> {
+        for (key, path) in [
+            ("compositor.path", &self.compositor_path),
+            ("fallback.path", &self.fallback_path),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(format!(
+                    "no {key} configured; set it to a store path in {ETC_CONFIG}"
+                ));
+            }
+            let meta = std::fs::metadata(path).map_err(|err| format!(
+                "{key} {} does not exist or cannot be read: {err}; set it in {ETC_CONFIG}",
+                path.display()
+            ))?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "{key} {} is not a regular file; set it in {ETC_CONFIG}",
+                    path.display()
+                ));
+            }
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Err(format!(
+                    "{key} {} is not executable; set it in {ETC_CONFIG}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The effective allowlist: built-in names plus configured extras, minus
     /// the compiled-in denylist, de-duplicated, in declaration order.
     pub fn allowlist(&self) -> Vec<String> {
@@ -259,6 +304,44 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.ready_timeout, Duration::from_secs(20));
         assert_eq!(cfg.allowlist(), DEFAULT_ALLOW);
+        // No Debian /usr/bin/mango default on the NixOS branch.
+        assert!(cfg.compositor_path.as_os_str().is_empty());
+        assert!(cfg.fallback_path.as_os_str().is_empty());
+        assert!(cfg.validate_binary_paths().is_err());
+    }
+
+    #[test]
+    fn binary_paths_must_exist_and_be_executable() {
+        let dir = std::env::temp_dir().join(format!("gimbal-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("runnable");
+        std::fs::write(&exe, b"#!/bin/true\n").unwrap();
+        let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe, perms).unwrap();
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"x").unwrap();
+
+        let mut cfg = Config {
+            compositor_path: exe.clone(),
+            fallback_path: exe.clone(),
+            ..Default::default()
+        };
+        assert!(cfg.validate_binary_paths().is_ok(), "both executables");
+
+        cfg.fallback_path = plain.clone();
+        assert!(cfg.validate_binary_paths().is_err(), "not executable");
+
+        cfg.fallback_path = dir.join("absent");
+        assert!(cfg.validate_binary_paths().is_err(), "does not exist");
+
+        cfg.fallback_path = exe.clone();
+        cfg.compositor_path = PathBuf::new();
+        assert!(cfg.validate_binary_paths().is_err(), "unset");
+
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -319,7 +402,7 @@ mod tests {
     fn relative_path_rejected() {
         let a = tmp("relpath", "compositor.path = mango\n");
         let (cfg, warns) = Config::load_from(std::slice::from_ref(&a));
-        assert_eq!(cfg.compositor_path, PathBuf::from("/usr/bin/mango"));
+        assert!(cfg.compositor_path.as_os_str().is_empty());
         assert_eq!(warns.len(), 1);
         std::fs::remove_file(a).unwrap();
     }

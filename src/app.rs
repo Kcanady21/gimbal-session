@@ -3,12 +3,18 @@
 //! The scope is created with `StartTransientUnit` and our own PID, so systemd
 //! moves this process into `app-graphical.slice` (or the background slice)
 //! before we replace it with the application. No shell is involved: the
-//! command is resolved on `PATH` here, and the remaining argv is passed
-//! through unchanged.
+//! command is resolved on the user manager's `PATH` here, and the remaining
+//! argv is passed through unchanged.
+//!
+//! There is no compiled-in default `PATH`. NixOS has no `/usr/bin`, and its
+//! sudo wrappers live in `/run/wrappers/bin`, which has to be searched first.
+//! If neither the user manager nor this process has a `PATH`, we say so
+//! instead of guessing a Debian one.
 //!
 //! Starting an app must never fail because of us. Every manager or scope
 //! error is logged once and the command is still exec'd.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -54,6 +60,78 @@ pub trait Exec {
     fn exec(&self, program: &Path, args: &[String], strip: &[&str]) -> io::Error;
 }
 
+/// Supplies the `PATH` used to resolve the command. Production uses the
+/// systemd user manager's own `Environment`; tests inject a fixed value.
+pub trait PathSource {
+    fn path(&self) -> Option<OsString>;
+}
+
+/// NixOS's sudo wrappers. On a system without this directory the PATH is
+/// left untouched.
+const WRAPPERS_DIR: &str = "/run/wrappers/bin";
+
+/// The user manager's `PATH`. D-Bus activation, XDG autostart and a compositor
+/// launcher can all start `app` with a different process environment, but they
+/// all share the manager's. A failure to read it is not fatal: fall back to
+/// the process `PATH`, and only fail if neither has one.
+struct SessionPath;
+
+impl PathSource for SessionPath {
+    fn path(&self) -> Option<OsString> {
+        let from_manager = units::Manager::connect_app(SCOPE_CALL_TIMEOUT)
+            .map_err(|err| err.to_string())
+            .and_then(|manager| manager.environment())
+            .ok()
+            .and_then(|env| env.get("PATH").cloned())
+            .filter(|value| !value.is_empty());
+        match from_manager {
+            Some(value) => Some(OsString::from(value)),
+            None => {
+                logging::warn(
+                    "app: no PATH in the user manager environment; using the process PATH",
+                );
+                std::env::var_os("PATH").filter(|value| !value.is_empty())
+            }
+        }
+    }
+}
+
+/// The process `PATH`, used by the existing tests so they stay deterministic.
+#[cfg(test)]
+struct ProcessPath;
+
+#[cfg(test)]
+impl PathSource for ProcessPath {
+    fn path(&self) -> Option<OsString> {
+        std::env::var_os("PATH").filter(|value| !value.is_empty())
+    }
+}
+
+/// Put `/run/wrappers/bin` first when it exists and is not already there.
+/// `sudo` is a wrapper there on NixOS; a manager PATH that omits or buries it
+/// would break `sudo` from an app launched through `gimbal-session app`.
+fn with_wrappers_first(path: &OsStr) -> OsString {
+    if !Path::new(WRAPPERS_DIR).is_dir() {
+        return path.to_os_string();
+    }
+    let wrappers = PathBuf::from(WRAPPERS_DIR);
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    if dirs.first() == Some(&wrappers) {
+        return path.to_os_string();
+    }
+    let reordered = prepend_dir(dirs, wrappers);
+    std::env::join_paths(reordered).unwrap_or_else(|_| path.to_os_string())
+}
+
+fn prepend_dir(dirs: Vec<PathBuf>, first: PathBuf) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(dirs.len() + 1);
+    out.push(first.clone());
+    out.extend(dirs.into_iter().filter(|dir| dir != &first));
+    out
+}
+
 struct SystemdScope;
 
 impl ScopeStarter for SystemdScope {
@@ -94,10 +172,20 @@ impl Exec for RealExec {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    run_with(args, &SystemdScope, &RealExec)
+    run_with_path(args, &SystemdScope, &RealExec, &SessionPath)
 }
 
+#[cfg(test)]
 fn run_with(args: &[String], starter: &dyn ScopeStarter, exec: &dyn Exec) -> ExitCode {
+    run_with_path(args, starter, exec, &ProcessPath)
+}
+
+fn run_with_path(
+    args: &[String],
+    starter: &dyn ScopeStarter,
+    exec: &dyn Exec,
+    source: &dyn PathSource,
+) -> ExitCode {
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -107,8 +195,17 @@ fn run_with(args: &[String], starter: &dyn ScopeStarter, exec: &dyn Exec) -> Exi
         }
     };
 
-    let resolved = match resolve_command(&parsed.command, std::env::var_os("PATH").as_deref()) {
+    let path = source.path().map(|value| with_wrappers_first(&value));
+    let resolved = match resolve_command(&parsed.command, path.as_deref()) {
         Ok(path) => path,
+        Err(ResolveError::NoPath) => {
+            logging::error(&format!(
+                "app: no PATH available to resolve {}: the user manager has none and \
+                 neither does this process; set PATH in the session environment",
+                parsed.command
+            ));
+            return ExitCode::from(127);
+        }
         Err(ResolveError::NotFound) => {
             logging::error(&format!("app: command not found: {}", parsed.command));
             return ExitCode::from(127);
@@ -257,11 +354,12 @@ fn random_suffix() -> io::Result<String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ResolveError {
+    NoPath,
     NotFound,
     NotExecutable,
 }
 
-fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Result<PathBuf, ResolveError> {
+fn resolve_command(command: &str, path: Option<&OsStr>) -> Result<PathBuf, ResolveError> {
     if command.contains('/') {
         let path = PathBuf::from(command);
         return match std::fs::metadata(&path) {
@@ -272,12 +370,14 @@ fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Result<Path
         };
     }
 
+    // No compiled-in default: an absent or empty PATH is an error, never a
+    // Debian guess. `/usr/local/bin:/usr/bin:/bin` does not exist on NixOS.
     let path = path
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+        .filter(|value| !value.is_empty())
+        .ok_or(ResolveError::NoPath)?;
     let mut saw_non_executable = false;
-    for dir in path_dirs(&path) {
-        let candidate = Path::new(dir).join(command);
+    for dir in path_dirs(path) {
+        let candidate = dir.join(command);
         match std::fs::metadata(&candidate) {
             Ok(metadata) if metadata.is_file() && is_executable(&metadata) => {
                 return Ok(candidate);
@@ -295,8 +395,8 @@ fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Result<Path
 
 /// `PATH` entries, with the empty entry skipped. POSIX says an empty entry
 /// means the current directory; in a launcher that is a trap, not a feature.
-fn path_dirs(path: &str) -> impl Iterator<Item = &str> {
-    path.split(':').filter(|dir| !dir.is_empty())
+fn path_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path).filter(|dir| !dir.as_os_str().is_empty())
 }
 
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
@@ -486,10 +586,51 @@ mod tests {
     #[test]
     fn empty_path_entries_are_skipped() {
         assert_eq!(
-            path_dirs(":/usr/bin::/bin:").collect::<Vec<_>>(),
-            vec!["/usr/bin", "/bin"]
+            path_dirs(OsStr::new(":/usr/bin::/bin:")).collect::<Vec<_>>(),
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
         );
-        assert_eq!(path_dirs(":").count(), 0);
+        assert_eq!(path_dirs(OsStr::new(":")).count(), 0);
+    }
+
+    #[test]
+    fn missing_path_is_a_clear_error_not_a_debian_guess() {
+        assert_eq!(resolve_command("ghostty", None), Err(ResolveError::NoPath));
+        assert_eq!(
+            resolve_command("ghostty", Some(OsStr::new(""))),
+            Err(ResolveError::NoPath)
+        );
+        // An absolute command still resolves without any PATH at all.
+        let own = std::env::current_exe().expect("own executable");
+        assert_eq!(resolve_command(own.to_str().unwrap(), None), Ok(own));
+    }
+
+    #[test]
+    fn wrappers_dir_is_moved_to_the_front() {
+        assert_eq!(
+            prepend_dir(
+                vec![
+                    PathBuf::from("/run/current-system/sw/bin"),
+                    PathBuf::from(WRAPPERS_DIR),
+                    PathBuf::from("/home/kyle/.nix-profile/bin"),
+                ],
+                PathBuf::from(WRAPPERS_DIR),
+            ),
+            vec![
+                PathBuf::from(WRAPPERS_DIR),
+                PathBuf::from("/run/current-system/sw/bin"),
+                PathBuf::from("/home/kyle/.nix-profile/bin"),
+            ]
+        );
+        // A PATH that already starts with the wrappers directory is unchanged.
+        let path = OsStr::new("/run/wrappers/bin:/run/current-system/sw/bin");
+        assert_eq!(
+            std::env::join_paths(prepend_dir(
+                std::env::split_paths(path).collect(),
+                PathBuf::from(WRAPPERS_DIR),
+            ))
+            .unwrap(),
+            OsString::from("/run/wrappers/bin:/run/current-system/sw/bin")
+        );
     }
 
     #[test]

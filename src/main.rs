@@ -1,24 +1,19 @@
 //! gimbal-session: the session manager for Mango.
 //!
 //! S1 implements start, stop, status, the internal finalize/watch helpers,
-//! and selftest. S2 adds `app`. S3 adds `check-update`, the tested-version
-//! manifest and contract test 10.
+//! and selftest. S2 adds `app`. The NixOS branch drops the S3/S4 update gate
+//! (canary, `check-update`, apt hook, manifest, run records and the greetd/PAM
+//! walk): NixOS generations and the `nixosTest` replace it.
 
 mod app;
 mod compositor;
 mod config;
 mod env;
 mod fallback;
-mod gate;
-mod greetd;
 mod logging;
 mod logind;
-mod manifest;
 mod process;
-mod records;
 mod selftest;
-mod sha256;
-mod unattended;
 mod units;
 
 use std::io::{Read, Write};
@@ -42,8 +37,8 @@ use crate::units::{
 };
 
 /// Internal switch used only by `selftest` when it spawns a real `start`.
-/// Honoured only when the canary's `/etc/gimbal-session/selftest-allowed`
-/// exists.
+/// Honoured only when the test host has opted in by creating
+/// `/etc/gimbal-session/selftest-allowed`.
 pub const SELFTEST_ENV: &str = "GIMBAL_SESSION_SKIP_LOGIND_CHECK";
 pub const SELFTEST_ALLOWED: &str = "/etc/gimbal-session/selftest-allowed";
 
@@ -63,8 +58,6 @@ fn main() -> ExitCode {
             _ => usage("watch needs a positive PID"),
         },
         Some("app") => app::run(&args[1..]),
-        Some("check-update") => gate::run(&args[1..]),
-        Some("print-unattended-blacklist") => unattended::run(&args[1..]),
         Some("help") | Some("-h") | Some("--help") if args.len() == 1 => {
             print_usage();
             ExitCode::SUCCESS
@@ -76,12 +69,9 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: gimbal-session start | stop | status | selftest\n\
+        "usage: gimbal-session start | stop | status | selftest | finalize\n\
          app [--name <id>] [--background] -- <cmd> [args...]\n\
-         check-update --apt [--force-canary] [--manifest <path>] [--porcelain]\n\
-         check-update --mango <build-dir> [--manifest <path>] [--porcelain]\n\
-         print-unattended-blacklist [--manifest <path>]\n\
-         internal: finalize | watch <pid>"
+         internal: watch <pid>"
     );
 }
 
@@ -119,6 +109,9 @@ fn cmd_start() -> ExitCode {
     let marker = fallback::state_path();
     logging::start_log(&marker);
     let cfg = load_config();
+    if let Err(err) = cfg.validate_binary_paths() {
+        return failure(&format!("configuration error: {err}"));
+    }
     logging::info(&format!(
         "compositor argv: {}",
         mango::describe_argv(&cfg.compositor_path)
