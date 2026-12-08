@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn compositor_unit_carries_the_unset_property() {
         let (_ready, ready_write) = rustix::pipe::pipe().expect("readiness pipe");
-        let props = unit_properties(ready_write, Path::new("/bin/mango"))
+        let props = unit_properties(ready_write, Path::new("/bin/mango"), &[])
             .expect("compositor unit properties");
         let (_, value) = props
             .iter()
