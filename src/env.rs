@@ -33,6 +33,11 @@ pub fn socket_path() -> PathBuf {
     session_dir().join("finalize.sock")
 }
 
+/// The running start's control socket (S6): `switch-card` asks here.
+pub fn control_path() -> PathBuf {
+    session_dir().join("control.sock")
+}
+
 pub fn lock_path() -> PathBuf {
     session_dir().join("teardown.lock")
 }
