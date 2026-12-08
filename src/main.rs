@@ -10,6 +10,7 @@ mod config;
 mod env;
 mod fallback;
 mod gate;
+mod gpu;
 mod greetd;
 mod logging;
 mod logind;
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
     match command {
         Some("start") if args.len() == 1 => cmd_start(),
         Some("stop") if args.len() == 1 => cmd_stop(),
+        Some("switch-card") if args.len() == 1 => cmd_switch_card(),
         Some("status") if args.len() == 1 => cmd_status(),
         Some("selftest") if args.len() == 1 => selftest::run(),
         Some("finalize") if args.len() == 1 => cmd_finalize(),
@@ -76,7 +78,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: gimbal-session start | stop | status | selftest\n\
+        "usage: gimbal-session start | stop | switch-card | status | selftest\n\
          app [--name <id>] [--background] -- <cmd> [args...]\n\
          check-update --apt [--force-canary] [--manifest <path>] [--porcelain]\n\
          check-update --mango <build-dir> [--manifest <path>] [--porcelain]\n\
@@ -227,86 +229,128 @@ fn cmd_start() -> ExitCode {
         Err(err) => return start_failed(&cfg, &format!("cannot start the bindpid watcher: {err}")),
     };
 
-    // 5. Preparatory target.
-    if let Err(err) = manager.start_unit(PRE_TARGET) {
-        return start_failed(&cfg, &format!("{PRE_TARGET} failed to start: {err}"));
-    }
-
-    // 6. Mango as a transient service, with the readiness pipe at fd 3 for `-r`.
-    let session = match Prepared::new(&cfg) {
-        Ok(session) => session,
-        Err(err) => return start_failed(&cfg, &format!("cannot prepare readiness: {err}")),
-    };
-
-    // 7 + 8. Wait for the `-r` byte and one valid finalize.
-    let finalized = match session.wait_for_ready(&manager, &cfg) {
-        Ok(vars) => vars,
-        Err(reason) => return start_failed(&cfg, &reason),
-    };
-
-    // 9 + 10. Import, record, then the session target.
-    if let Err(err) = import_environment(&manager, &finalized, &cfg, &me, &watcher) {
-        return start_failed(&cfg, &format!("environment import failed: {err}"));
-    }
-    if let Err(err) = manager.start_unit(SESSION_TARGET) {
-        return start_failed(&cfg, &format!("{SESSION_TARGET} failed to start: {err}"));
-    }
-
-    // 11. Ready.
-    let failures = state.failures_since_success();
-    if let Err(err) = fallback::record_success(&marker) {
-        logging::warn(&format!("cannot update fallback marker: {err}"));
-    }
-    logging::info(&format!(
-        "ready: {} names imported, {} active",
-        finalized.len(),
-        SESSION_TARGET
-    ));
-    // `xdg-desktop-autostart.target` has RefuseManualStart=yes, so it cannot be
-    // started with StartUnit. `gimbal-session.target` carries
-    // Wants=xdg-desktop-autostart.target; systemd starts it as a dependency of
-    // the target above. Wants= keeps a failure non-fatal: the session is
-    // already ready, so only the state is logged.
-    match manager.unit_active_state(AUTOSTART_TARGET) {
-        Ok(state) => {
-            // An inactive target with a queued job is still starting, not a
-            // failure (review N1).
-            let job = manager.unit_job_id(AUTOSTART_TARGET).unwrap_or(None);
-            let (warning, line) = autostart_line(&state, job);
-            if warning {
-                logging::warn(&line);
-            } else {
-                logging::info(&line);
-            }
+    // From here on the session can be switched to another card (S6): the
+    // steps run again with the login kept. `switched` is set while starting
+    // again after a switch; if the chosen card doesn't come up, wlroots' own
+    // choice is tried once before the usual failure path.
+    let mut switched = false;
+    let mut use_card = true;
+    loop {
+        // 5. Preparatory target.
+        if let Err(err) = manager.start_unit(PRE_TARGET) {
+            return start_failed(&cfg, &format!("{PRE_TARGET} failed to start: {err}"));
         }
-        Err(err) => logging::warn(&format!(
-            "cannot read {AUTOSTART_TARGET} state: {err}; the session is ready anyway"
-        )),
-    }
-    if failures > 0 {
-        let reason = state.last_failure_reason().unwrap_or("unknown").to_string();
-        std::thread::spawn(move || {
-            if let Ok(manager) = units::Manager::connect() {
-                manager.notify(
+
+        // 6. Mango as a transient service, with the readiness pipe at fd 3 for `-r`.
+        let session = match Prepared::new(&cfg, use_card) {
+            Ok(session) => session,
+            Err(err) => return start_failed(&cfg, &format!("cannot prepare readiness: {err}")),
+        };
+
+        // 7 + 8. Wait for the `-r` byte and one valid finalize.
+        let finalized = match session.wait_for_ready(&manager, &cfg) {
+            Ok(vars) => vars,
+            Err(reason) if switched && use_card => {
+                logging::warn(&format!(
+                    "switching cards: Mango didn't start ({reason}); trying wlroots' own choice"
+                ));
+                drop(session);
+                if let Err(err) = teardown(Origin::Switch) {
+                    logging::warn(&format!("teardown before the retry: {err}"));
+                }
+                use_card = false;
+                continue;
+            }
+            Err(reason) => return start_failed(&cfg, &reason),
+        };
+
+        // 9 + 10. Import, record, then the session target.
+        if let Err(err) = import_environment(&manager, &finalized, &cfg, &me, &watcher) {
+            return start_failed(&cfg, &format!("environment import failed: {err}"));
+        }
+        if let Err(err) = manager.start_unit(SESSION_TARGET) {
+            return start_failed(&cfg, &format!("{SESSION_TARGET} failed to start: {err}"));
+        }
+
+        // 11. Ready.
+        let failures = state.failures_since_success();
+        if let Err(err) = fallback::record_success(&marker) {
+            logging::warn(&format!("cannot update fallback marker: {err}"));
+        }
+        logging::info(&format!(
+            "ready: {} names imported, {} active",
+            finalized.len(),
+            SESSION_TARGET
+        ));
+        // `xdg-desktop-autostart.target` has RefuseManualStart=yes, so it cannot be
+        // started with StartUnit. `gimbal-session.target` carries
+        // Wants=xdg-desktop-autostart.target; systemd starts it as a dependency of
+        // the target above. Wants= keeps a failure non-fatal: the session is
+        // already ready, so only the state is logged.
+        match manager.unit_active_state(AUTOSTART_TARGET) {
+            Ok(state) => {
+                // An inactive target with a queued job is still starting, not a
+                // failure (review N1).
+                let job = manager.unit_job_id(AUTOSTART_TARGET).unwrap_or(None);
+                let (warning, line) = autostart_line(&state, job);
+                if warning {
+                    logging::warn(&line);
+                } else {
+                    logging::info(&line);
+                }
+            }
+            Err(err) => logging::warn(&format!(
+                "cannot read {AUTOSTART_TARGET} state: {err}; the session is ready anyway"
+            )),
+        }
+        if failures > 0 {
+            let reason = state.last_failure_reason().unwrap_or("unknown").to_string();
+            std::thread::spawn(move || {
+                if let Ok(manager) = units::Manager::connect() {
+                    manager.notify(
                     "Gimbal session recovered",
                     &format!(
                         "The managed session failed {failures} time(s) before this one. Last reason: {reason}."
                     ),
                 );
-            }
-        });
-    }
+                }
+            });
+        }
 
-    // Wait for Mango to stop, then tear down. A crash here is the watcher's
-    // job; a `stop` signal also ends this process and the watcher cleans up.
-    match manager.unit_main_pid(MANGO_UNIT) {
-        Ok(Some(pid)) => {
-            if let Ok(pidfd) = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()) {
-                wait_forever(pidfd);
+        // Wait for Mango to stop, or for `switch-card` (S6). A crash here is the
+        // watcher's job; a `stop` signal also ends this process and the watcher
+        // cleans up. Only an explicit request through the control socket starts
+        // Mango again (requirement 6 still holds for crashes).
+        let control = bind_control();
+        let end = match manager.unit_main_pid(MANGO_UNIT) {
+            Ok(Some(pid)) => match pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()) {
+                Ok(pidfd) => wait_for_end(pidfd, control.as_ref()),
+                Err(_) => End::Exited,
+            },
+            Ok(None) => {
+                logging::warn("Mango is already gone after readiness");
+                End::Exited
+            }
+            Err(err) => {
+                logging::warn(&format!("cannot read Mango's main PID: {err}"));
+                End::Exited
+            }
+        };
+        drop(control);
+        let _ = std::fs::remove_file(env::control_path());
+        match end {
+            End::Exited => break,
+            End::Switch => {
+                logging::info(
+                    "switch-card: closing the desktop and starting it again on the chosen card; the login stays",
+                );
+                if let Err(err) = teardown(Origin::Switch) {
+                    logging::warn(&format!("switch teardown: {err}"));
+                }
+                switched = true;
+                use_card = true;
             }
         }
-        Ok(None) => logging::warn("Mango is already gone after readiness"),
-        Err(err) => logging::warn(&format!("cannot read Mango's main PID: {err}")),
     }
 
     if let Err(err) = teardown(Origin::Start) {
@@ -423,7 +467,7 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn new(cfg: &Config) -> Result<Self, String> {
+    fn new(cfg: &Config, use_card: bool) -> Result<Self, String> {
         let dir = env::session_dir();
         env::prepare_session_dir(&dir).map_err(|e| format!("session directory: {e}"))?;
         // The write end goes to Mango through ExtraFileDescriptors; systemd
@@ -445,7 +489,19 @@ impl Prepared {
             .map_err(|e| format!("finalize socket: {e}"))?;
 
         let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
-        let props = mango::unit_properties(ready_write, &cfg.compositor_path)?;
+        // The card Mango draws with (M28 GG10, S6): read at every start, so
+        // a switch and the next login both follow `graphics.json`.
+        let extra: Vec<(String, String)> = if use_card {
+            let (devices, words) = gpu::for_start();
+            logging::info(&format!("drawing card: {words}"));
+            devices
+                .map(|d| vec![("WLR_DRM_DEVICES".to_string(), d)])
+                .unwrap_or_default()
+        } else {
+            logging::warn("drawing card: wlroots' own choice (the chosen card didn't start)");
+            Vec::new()
+        };
+        let props = mango::unit_properties(ready_write, &cfg.compositor_path, &extra)?;
         manager.start_transient(MANGO_UNIT, props)?;
         Ok(Self { ready, listener })
     }
@@ -818,6 +874,9 @@ fn cmd_stop() -> ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
     Start,
+    /// A switch to another card (S6): the login, the start process and its
+    /// watcher stay; everything else stops as at logout.
+    Switch,
     Stop,
     Watcher,
     Stale,
@@ -859,7 +918,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
         Err(err) => {
             // Without the manager nothing can be stopped or restored; keep the
             // record so a later teardown can retry the environment restore.
-            remove_runtime_files(false);
+            remove_runtime_files(false, false);
             return Err(format!("user manager: {err}"));
         }
     };
@@ -916,7 +975,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
         errors.push(format!("stopping {PRE_TARGET}: {err}"));
     }
 
-    remove_runtime_files(environment_restored);
+    remove_runtime_files(environment_restored, origin == Origin::Switch);
     if !environment_restored {
         logging::warn(
             "keeping the teardown record; a later teardown will retry the environment restore",
@@ -924,6 +983,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
     }
 
     if origin != Origin::Watcher
+        && origin != Origin::Switch
         && let Some(watcher) = watcher
         && let Err(err) = manager.stop_unit(&watcher)
     {
@@ -931,7 +991,7 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
         errors.push(format!("stopping {watcher}: {err}"));
     }
 
-    if environment_restored {
+    if environment_restored && origin != Origin::Switch {
         let dir = env::session_dir();
         let _ = std::fs::remove_dir(&dir);
     }
@@ -945,12 +1005,15 @@ pub(crate) fn teardown(origin: Origin) -> Result<(), String> {
 
 /// Remove the runtime files. The teardown record is kept when the environment
 /// restore failed, so a later teardown can retry it.
-fn remove_runtime_files(remove_record: bool) {
+fn remove_runtime_files(remove_record: bool, keep_start: bool) {
     if remove_record {
         let _ = std::fs::remove_file(env::record_path());
     }
-    let _ = std::fs::remove_file(env::start_pid_path());
+    if !keep_start {
+        let _ = std::fs::remove_file(env::start_pid_path());
+    }
     let _ = std::fs::remove_file(env::socket_path());
+    let _ = std::fs::remove_file(env::control_path());
     // An S1 session left this FIFO behind; the readiness path is a pipe now.
     let _ = std::fs::remove_file(env::session_dir().join("ready.fifo"));
 }
@@ -1052,6 +1115,101 @@ fn cmd_watch(pid: i32) -> ExitCode {
     }
 }
 
+/// How the wait after readiness ended.
+enum End {
+    /// Mango stopped (logout, `stop`, or a crash).
+    Exited,
+    /// `gimbal-session switch-card` asked for the desktop on another card.
+    Switch,
+}
+
+/// The control socket `switch-card` connects to (S6), private to this user.
+fn bind_control() -> Option<UnixListener> {
+    let path = env::control_path();
+    let _ = std::fs::remove_file(&path);
+    let old = rustix::process::umask(Mode::from_bits_truncate(0o077));
+    let listener = UnixListener::bind(&path);
+    rustix::process::umask(old);
+    match listener {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        }
+        Err(err) => {
+            logging::warn(&format!(
+                "control socket: {err}; switch-card won't work in this session"
+            ));
+            None
+        }
+    }
+}
+
+/// Waits for Mango's exit or a valid `switch-card` request: same user,
+/// exactly `switch-card\n`. Anything else is answered `no` and ignored.
+fn wait_for_end(pidfd: OwnedFd, control: Option<&UnixListener>) -> End {
+    let me = rustix::process::geteuid();
+    loop {
+        let pid_fd = pidfd.as_fd();
+        let mut fds = vec![PollFd::new(&pid_fd, PollFlags::IN | PollFlags::HUP)];
+        let control_fd = control.map(|l| l.as_fd());
+        if let Some(fd) = &control_fd {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return End::Exited,
+        }
+        if fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) {
+            return End::Exited;
+        }
+        if let Some(l) = control
+            && let Ok((mut stream, _)) = l.accept()
+        {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let same_user =
+                rustix::net::sockopt::socket_peercred(&stream).is_ok_and(|c| c.uid == me);
+            let mut buf = [0u8; 32];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if same_user && &buf[..n] == b"switch-card\n" {
+                let _ = stream.write_all(b"ok\n");
+                return End::Switch;
+            }
+            let _ = stream.write_all(b"no\n");
+        }
+    }
+}
+
+/// `gimbal-session switch-card` (S6): asks the running session to start the
+/// desktop again on the card `graphics.json` names. Apps close; the login
+/// stays.
+fn cmd_switch_card() -> ExitCode {
+    let path = env::control_path();
+    let mut stream = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            return failure(&format!(
+                "no running Gimbal session here to switch ({}: {err})",
+                path.display()
+            ));
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    if let Err(err) = stream.write_all(b"switch-card\n") {
+        return failure(&format!("cannot ask the session: {err}"));
+    }
+    let mut buf = [0u8; 8];
+    match stream.read(&mut buf) {
+        Ok(n) if &buf[..n] == b"ok\n" => {
+            println!("The desktop is moving to {}.", gpu::for_start().1);
+            ExitCode::SUCCESS
+        }
+        Ok(_) => failure("the session refused the request"),
+        Err(err) => failure(&format!("no answer from the session: {err}")),
+    }
+}
+
 fn wait_forever(pidfd: OwnedFd) {
     loop {
         let fd = pidfd.as_fd();
@@ -1074,7 +1232,7 @@ pub(crate) struct SelftestMango {
 impl SelftestMango {
     pub(crate) fn start(cfg: &Config) -> Result<Self, String> {
         let manager = units::Manager::connect().map_err(|e| format!("user manager: {e}"))?;
-        let prepared = Prepared::new(cfg)?;
+        let prepared = Prepared::new(cfg, true)?;
         let vars = prepared.wait_for_ready(&manager, cfg)?;
         logging::info(&format!(
             "selftest Mango ready with {} finalized names",
@@ -1117,6 +1275,7 @@ fn cmd_status() -> ExitCode {
         .map(|r| process_alive(&r.start))
         .unwrap_or(false);
     println!("running: {}", if running { "yes" } else { "no" });
+    println!("drawing card at the next start: {}", gpu::for_start().1);
     if let Some(record) = &record {
         println!(
             "record start pid: {} (start time {})",

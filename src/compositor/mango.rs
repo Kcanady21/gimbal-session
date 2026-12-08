@@ -80,6 +80,7 @@ pub fn unit_environment() -> Vec<(String, String)> {
 pub fn unit_properties(
     readiness: OwnedFd,
     compositor: &Path,
+    extra: &[(String, String)],
 ) -> Result<Vec<(String, Variant<'static>)>, String> {
     let args = vec![
         "-r".to_string(),
@@ -88,10 +89,13 @@ pub fn unit_properties(
         finalize_command(),
     ];
     let exec = units::exec_start(compositor, &args)?;
+    // Extra names for this start only: the card list (M28, S6).
+    let mut environment = unit_environment();
+    environment.extend(extra.iter().cloned());
     let mut props = units::base_service_properties(
         "Mango (gimbal-session)",
         exec,
-        &unit_environment(),
+        &environment,
         Some("session-graphical.slice"),
     );
     let fds: Vec<(zbus::Fd<'static>, String)> =
