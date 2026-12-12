@@ -62,6 +62,20 @@ in
         start fails before readiness, `start` execs this same binary directly.
       '';
     };
+
+    compositorPath = lib.mkOption {
+      type = lib.types.path;
+      default = "${cfg.compositor}/bin/mango";
+      defaultText = lib.literalExpression ''"''${config.gimbal.session.compositor}/bin/mango"'';
+      example = "/run/wrappers/bin/mango";
+      description = ''
+        The binary written to compositor.path, the one a normal login starts.
+        Defaults to the compositor package's bin/mango. Set it to a
+        security.wrappers path to start Mango with extra capabilities.
+        fallback.path always stays the plain package binary, so a missing or
+        broken wrapper still logs in (R3).
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -73,11 +87,13 @@ in
     # requires passthru.providedSessions to match the .desktop basename.
     services.displayManager.sessionPackages = [ cfg.package ];
 
-    # NixOS has no /usr/bin/mango. Both paths must be absolute store paths;
+    # NixOS has no /usr/bin/mango. Both paths must be absolute executables;
     # validate_binary_paths() in the binary fails clearly if they are not.
+    # compositor.path may be a /run/wrappers path (not in the store); the
+    # fallback is always the store binary.
     environment.etc."gimbal-session/config".text = ''
       # Written by the gimbal.session NixOS module.
-      compositor.path = ${cfg.compositor}/bin/mango
+      compositor.path = ${cfg.compositorPath}
       fallback.path = ${cfg.compositor}/bin/mango
     '';
 
