@@ -9,7 +9,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The allowlist from design section 3.1.4.
+/// The allowlist from design section 3.1.4, plus Mango's IPC socket.
+///
+/// `MANGO_INSTANCE_SIGNATURE` (HANDOFF-23): Noctalia runs as a user service
+/// (`noctalia.service`, so it restarts after a crash) instead of a child of
+/// Mango. Its Mango integration (workspaces, `mmsg`) finds Mango only through
+/// this name, which a user service gets from the manager, not from Mango. The
+/// teardown record removes it again at logout, and the compositor unit unsets
+/// it (`STALE_DISPLAY_VARS`), so a stale value never reaches the next Mango.
 pub const DEFAULT_ALLOW: &[&str] = &[
     "WAYLAND_DISPLAY",
     "DISPLAY",
@@ -19,6 +26,7 @@ pub const DEFAULT_ALLOW: &[&str] = &[
     "XDG_SESSION_ID",
     "XCURSOR_THEME",
     "XCURSOR_SIZE",
+    "MANGO_INSTANCE_SIGNATURE",
 ];
 
 /// Compiled-in denylist from design section 3.1.4. It always wins over
@@ -305,6 +313,17 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    /// HANDOFF-23: Noctalia, a user service, finds Mango only through the
+    /// manager's environment.
+    #[test]
+    fn mango_ipc_socket_reaches_the_manager() {
+        assert!(
+            Config::default()
+                .allowlist()
+                .contains(&"MANGO_INSTANCE_SIGNATURE".to_string())
+        );
     }
 
     #[test]

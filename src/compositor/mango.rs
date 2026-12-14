@@ -36,8 +36,10 @@ pub const MANGO_NO_SESSION: &str = "MANGO_NO_SESSION";
 /// still there at the next login. Mango's `main()` sets `skip_session_env` from
 /// exactly these four names, then tries to run nested inside a display that is
 /// gone, and gimbal-session falls back again. Mango sets these itself for its
-/// children, and the finalize import still puts the *new* values into the
-/// manager, so nothing in the session core depends on Mango inheriting them.
+/// children, and the finalize import puts the *new* values into the manager
+/// (`MANGO_INSTANCE_SIGNATURE` only since HANDOFF-23: before, it wasn't on the
+/// allowlist and the manager never had it), so nothing in the session core
+/// depends on Mango inheriting them.
 pub const STALE_DISPLAY_VARS: &[&str] = &[
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
